@@ -1,8 +1,11 @@
 #include <stdio.h>
 #include <time.h>
+#include <mutex>
 
 #include "Logger.h"
 #include "util.h"
+
+static std::mutex _logMutex;
 
 bool LogLevel::isValid(int level)
 {
@@ -76,6 +79,7 @@ void Logger::log(int logLevel, std::string msg)
 {
 	std::string str = formatLog(logLevel, msg);
 
+	std::lock_guard<std::mutex> lock(_logMutex);
 	fprintf(stderr, "%s\n", str.c_str());
 }
 

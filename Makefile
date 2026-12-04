@@ -10,7 +10,7 @@ LIBS+=-L$(LIBDIR)
 
 # C++ options
 CXX=g++
-CXXFLAGS=-O3 -std=c++11
+CXXFLAGS=-O3 -std=c++11 -pthread
 
 # CUDA variables
 # H100 / H100 NVL (Hopper) -> compute capability 9.0. Requires CUDA 12.0+.

@@ -45,6 +45,8 @@ private:
 
     void cudaCall(cudaError_t err);
 
+    void bindDevice();
+
     void generateStartingPoints();
 
     CudaDeviceKeys _deviceKeys;

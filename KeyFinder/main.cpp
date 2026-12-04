@@ -1,6 +1,10 @@
 #include <stdio.h>
 #include <fstream>
 #include <iostream>
+#include <thread>
+#include <mutex>
+#include <map>
+#include <exception>
 
 #include "KeyFinder.h"
 #include "AddressUtil.h"
@@ -14,6 +18,7 @@
 
 #ifdef BUILD_CUDA
 #include "CudaKeySearchDevice.h"
+#include "cudabridge.h"
 #endif
 
 #ifdef BUILD_OPENCL
@@ -57,11 +62,48 @@ typedef struct {
     bool follow = false;
 }RunConfig;
 
+struct DeviceJob {
+    DeviceManager::DeviceInfo info;
+    secp256k1::uint256 startKey;
+    secp256k1::uint256 endKey;
+    secp256k1::uint256 nextKey;
+    bool empty;
+    double speed;
+    uint64_t keysThisRun;
+    uint64_t freeMemory;
+    uint64_t deviceMemory;
+    uint64_t targets;
+    std::string error;
+
+    DeviceJob()
+        : empty(true), speed(0), keysThisRun(0), freeMemory(0), deviceMemory(0), targets(0)
+    {
+    }
+};
+
+struct KeyspaceShare {
+    secp256k1::uint256 start;
+    secp256k1::uint256 end;
+    bool empty;
+
+    KeyspaceShare() : empty(true)
+    {
+    }
+};
+
 static RunConfig _config;
 
 std::vector<DeviceManager::DeviceInfo> _devices;
 
-void writeCheckpoint(secp256k1::uint256 nextKey);
+static std::mutex _stateMutex;
+static std::vector<DeviceJob> _jobs;
+static std::vector<KeyFinder *> _finders;
+static thread_local int _jobIndex = -1;
+static bool _optDevice = false;
+static std::map<int, secp256k1::uint256> _checkpointNext;
+static bool _checkpointHasDevices = false;
+
+void writeCheckpointUnlocked(bool force);
 
 static uint64_t _lastUpdate = 0;
 static uint64_t _runningTime = 0;
@@ -72,6 +114,8 @@ static uint64_t _startTime = 0;
 */
 void resultCallback(KeySearchResult info)
 {
+	std::lock_guard<std::mutex> lock(_stateMutex);
+
 	// Report 2*key+1 instead of the raw private key.
 	secp256k1::uint256 reportedKey = info.privateKey.mul(2).add(1);
 
@@ -80,78 +124,104 @@ void resultCallback(KeySearchResult info)
 
 		std::string s = info.address + " " + reportedKey.toString(16) + " " + info.publicKey.toString(info.compressed);
 		util::appendToFile(_config.resultsFile, s);
-
-		return;
-	}
-
-	std::string logStr = "Address:     " + info.address + "\n";
-	logStr += "Private key: " + reportedKey.toString(16) + "\n";
-	logStr += "Compressed:  ";
-
-	if(info.compressed) {
-		logStr += "yes\n";
 	} else {
-		logStr += "no\n";
+		std::string logStr = "Address:     " + info.address + "\n";
+		logStr += "Private key: " + reportedKey.toString(16) + "\n";
+		logStr += "Compressed:  ";
+
+		if(info.compressed) {
+			logStr += "yes\n";
+		} else {
+			logStr += "no\n";
+		}
+
+		logStr += "Public key:  \n";
+
+		if(info.compressed) {
+			logStr += info.publicKey.toString(true) + "\n";
+		} else {
+			logStr += info.publicKey.x.toString(16) + "\n";
+			logStr += info.publicKey.y.toString(16) + "\n";
+		}
+
+		Logger::log(LogLevel::Info, logStr);
 	}
 
-	logStr += "Public key:  \n";
-
-	if(info.compressed) {
-		logStr += info.publicKey.toString(true) + "\n";
-	} else {
-		logStr += info.publicKey.x.toString(16) + "\n";
-		logStr += info.publicKey.y.toString(16) + "\n";
+	for(size_t i = 0; i < _finders.size(); i++) {
+		if(_finders[i] != NULL) {
+			_finders[i]->stop();
+		}
 	}
-
-	Logger::log(LogLevel::Info, logStr);
 }
+
 
 /**
 Callback to display progress
 */
-void statusCallback(KeySearchStatus info)
+static std::string formatSpeed(double speed)
 {
-	std::string speedStr;
-
-	if(info.speed < 0.01) {
-		speedStr = "< 0.01 MKey/s";
-	} else {
-		speedStr = util::format("%.2f", info.speed) + " MKey/s";
+	if(speed < 0.01) {
+		return "< 0.01 MKey/s";
 	}
 
-	std::string totalStr = "(" + util::formatThousands(_config.totalkeys + info.total) + " total)";
+	return util::format("%.2f", speed) + " MKey/s";
+}
 
-	std::string timeStr = "[" + util::formatSeconds((unsigned int)((_config.elapsed + info.totalTime) / 1000)) + "]";
+static void printJobLine(const DeviceJob &job, const std::string &totalStr, const std::string &timeStr, bool carriageReturn)
+{
+	std::string usedMemStr = util::format((job.deviceMemory - job.freeMemory) / (1024 * 1024));
+	std::string totalMemStr = util::format(job.deviceMemory / (1024 * 1024));
+	std::string targetStr = util::format(job.targets) + " target" + (job.targets > 1 ? "s" : "");
 
-	std::string usedMemStr = util::format((info.deviceMemory - info.freeMemory) /(1024 * 1024));
+	std::string devName = util::format(job.info.id) + ":" + job.info.name;
+	if(devName.length() > 24) {
+		devName = devName.substr(0, 24);
+	} else {
+		devName += std::string(24 - devName.length(), ' ');
+	}
 
-	std::string totalMemStr = util::format(info.deviceMemory / (1024 * 1024));
+	const char *formatStr = carriageReturn
+		? "\r%s %s / %sMB | %s %s %s %s"
+		: "%s %s/%sMB | %s %s %s %s\n";
 
-    std::string targetStr = util::format(info.targets) + " target" + (info.targets > 1 ? "s" : "");
+	printf(formatStr, devName.c_str(), usedMemStr.c_str(), totalMemStr.c_str(), targetStr.c_str(), formatSpeed(job.speed).c_str(), totalStr.c_str(), timeStr.c_str());
+}
 
+void statusCallback(KeySearchStatus info)
+{
+	std::lock_guard<std::mutex> lock(_stateMutex);
 
-	// Fit device name in 24 characters, pad with spaces if less
-	std::string devName = info.deviceName.substr(0, 24);
-	devName += std::string(24 - devName.length(), ' ');
+	if(_jobIndex < 0 || _jobIndex >= (int)_jobs.size()) {
+		return;
+	}
 
-    const char *formatStr = NULL;
+	DeviceJob &job = _jobs[_jobIndex];
+	job.nextKey = info.nextKey;
+	job.speed = info.speed;
+	job.keysThisRun = info.total;
+	job.freeMemory = info.freeMemory;
+	job.deviceMemory = info.deviceMemory;
+	job.targets = info.targets;
 
-    if(_config.follow) {
-        formatStr = "%s %s/%sMB | %s %s %s %s\n";
-    } else {
-        formatStr = "\r%s %s / %sMB | %s %s %s %s";
-    }
+	double combinedSpeed = 0;
+	uint64_t combinedTotal = _config.totalkeys;
+	for(size_t i = 0; i < _jobs.size(); i++) {
+		combinedSpeed += _jobs[i].speed;
+		combinedTotal += _jobs[i].keysThisRun;
+	}
 
-	printf(formatStr, devName.c_str(), usedMemStr.c_str(), totalMemStr.c_str(), targetStr.c_str(), speedStr.c_str(), totalStr.c_str(), timeStr.c_str());
+	std::string totalStr = "(" + util::formatThousands(combinedTotal) + " total)";
+	std::string timeStr = "[" + util::formatSeconds((unsigned int)((_config.elapsed + (util::getSystemTime() - _startTime)) / 1000)) + "]";
 
-    if(_config.checkpointFile.length() > 0) {
-        uint64_t t = util::getSystemTime();
-        if(t - _lastUpdate >= _config.checkpointInterval) {
-            Logger::log(LogLevel::Info, "Checkpoint");
-            writeCheckpoint(info.nextKey);
-            _lastUpdate = t;
-        }
-    }
+	if(_jobs.size() == 1) {
+		printJobLine(_jobs[0], totalStr, timeStr, !_config.follow);
+	} else {
+		printJobLine(job, totalStr, timeStr, false);
+		printf("Combined                  %s %s %s\n", formatSpeed(combinedSpeed).c_str(), totalStr.c_str(), timeStr.c_str());
+	}
+	fflush(stdout);
+
+	writeCheckpointUnlocked(false);
 }
 
 /**
@@ -200,7 +270,7 @@ void usage()
     printf("-u, --uncompressed      Use Uncompressed points\n");
     printf("--compression  MODE     Specify compression where MODE is\n");
     printf("                          COMPRESSED or UNCOMPRESSED or BOTH\n");
-    printf("-d, --device ID         Use device ID\n");
+    printf("-d, --device ID         Use device ID (default: every CUDA device)\n");
     printf("-b, --blocks N          N blocks\n");
     printf("-t, --threads N         N threads per block\n");
     printf("-p, --points N          N points per thread\n");
@@ -220,36 +290,6 @@ void usage()
     printf("--continue FILE         Save/load progress from FILE\n");
 }
 
-
-/**
- Finds default parameters depending on the device
- */
-typedef struct {
-	int threads;
-	int blocks;
-	int pointsPerThread;
-}DeviceParameters;
-
-DeviceParameters getDefaultParameters(const DeviceManager::DeviceInfo &device)
-{
-	DeviceParameters p;
-
-	// Block size for the key-search kernel (must be a multiple of 32)
-	p.threads = 256;
-
-	// Target ~6 resident blocks per SM with 256-thread blocks (1536 threads/SM,
-	// the max resident threads for sm_86/Ampere). For CUDA, computeUnits == SM count.
-	if(device.type == DeviceManager::DeviceType::CUDA && device.computeUnits > 0) {
-		p.blocks = 6 * device.computeUnits;
-	} else {
-		p.blocks = 32; // OpenCL / fallback
-	}
-
-	// Larger batch amortizes the modular inversion over more points
-	p.pointsPerThread = 64;
-
-	return p;
-}
 
 static KeySearchDevice *getDeviceContext(DeviceManager::DeviceInfo &device, int blocks, int threads, int pointsPerThread)
 {
@@ -321,21 +361,60 @@ static std::string getCompressionString(int mode)
     throw std::string("Invalid compression setting '" + util::format(mode) + "'");
 }
 
-void writeCheckpoint(secp256k1::uint256 nextKey)
+void writeCheckpointUnlocked(bool force)
 {
+    if(_config.checkpointFile.length() == 0) {
+        return;
+    }
+
+    uint64_t t = util::getSystemTime();
+    bool due = (t - _lastUpdate) >= _config.checkpointInterval;
+    if(!force && !due) {
+        return;
+    }
+
+    secp256k1::uint256 minNext = _config.endKey;
+    bool haveNext = false;
+    for(size_t i = 0; i < _jobs.size(); i++) {
+        if(_jobs[i].empty) {
+            continue;
+        }
+        if(!haveNext || _jobs[i].nextKey.cmp(minNext) < 0) {
+            minNext = _jobs[i].nextKey;
+            haveNext = true;
+        }
+    }
+    if(!haveNext) {
+        minNext = _config.nextKey;
+    }
+
     std::ofstream tmp(_config.checkpointFile, std::ios::out);
 
     tmp << "start=" << _config.startKey.toString() << std::endl;
-    tmp << "next=" << nextKey.toString() << std::endl;
+    tmp << "next=" << minNext.toString() << std::endl;
     tmp << "end=" << _config.endKey.toString() << std::endl;
     tmp << "blocks=" << _config.blocks << std::endl;
     tmp << "threads=" << _config.threads << std::endl;
     tmp << "points=" << _config.pointsPerThread << std::endl;
     tmp << "compression=" << getCompressionString(_config.compression) << std::endl;
-    tmp << "device=" << _config.device << std::endl;
+    if(_optDevice) {
+        tmp << "device=" << _config.device << std::endl;
+    } else {
+        tmp << "device=all" << std::endl;
+    }
     tmp << "elapsed=" << (_config.elapsed + util::getSystemTime() - _startTime) << std::endl;
-    tmp << "stride=" << _config.stride.toString();
+    tmp << "stride=" << _config.stride.toString() << std::endl;
+
+    for(size_t i = 0; i < _jobs.size(); i++) {
+        tmp << "next." << _jobs[i].info.id << "=" << _jobs[i].nextKey.toString() << std::endl;
+    }
+
     tmp.close();
+
+    if(due) {
+        Logger::log(LogLevel::Info, "Checkpoint");
+    }
+    _lastUpdate = t;
 }
 
 void readCheckpointFile()
@@ -377,63 +456,332 @@ void readCheckpointFile()
         _config.stride = util::parseUInt64(entries["stride"].value);
     }
 
+    _checkpointNext.clear();
+    _checkpointHasDevices = false;
+    for(std::map<std::string, ConfigFileEntry>::iterator it = entries.begin(); it != entries.end(); ++it) {
+        const std::string &key = it->first;
+        if(key.size() > 5 && key.compare(0, 5, "next.") == 0) {
+            try {
+                int id = (int)util::parseUInt32(key.substr(5));
+                _checkpointNext[id] = secp256k1::uint256(it->second.value);
+                _checkpointHasDevices = true;
+            } catch(...) {
+            }
+        }
+    }
+
     _config.totalkeys = (_config.nextKey - _config.startKey).toUint64();
+}
+
+static std::vector<DeviceManager::DeviceInfo> selectDevices()
+{
+    std::vector<DeviceManager::DeviceInfo> selected;
+
+    if(_optDevice) {
+        if(_config.device < 0 || _config.device >= (int)_devices.size()) {
+            throw std::string("device " + util::format(_config.device) + " does not exist");
+        }
+        selected.push_back(_devices[_config.device]);
+        return selected;
+    }
+
+    bool anyCuda = false;
+    for(size_t i = 0; i < _devices.size(); i++) {
+        if(_devices[i].type == DeviceManager::DeviceType::CUDA) {
+            anyCuda = true;
+            break;
+        }
+    }
+
+    for(size_t i = 0; i < _devices.size(); i++) {
+        if(anyCuda && _devices[i].type != DeviceManager::DeviceType::CUDA) {
+            continue;
+        }
+        selected.push_back(_devices[i]);
+    }
+
+    return selected;
+}
+
+static void splitRange(const secp256k1::uint256 &rangeStart, const secp256k1::uint256 &rangeEnd, int count, std::vector<KeyspaceShare> &shares)
+{
+    shares.clear();
+    shares.resize(count);
+
+    if(count <= 0) {
+        return;
+    }
+
+    if(rangeStart.cmp(rangeEnd) > 0) {
+        for(int i = 0; i < count; i++) {
+            shares[i].start = rangeStart;
+            shares[i].end = rangeStart;
+            shares[i].empty = true;
+        }
+        return;
+    }
+
+    secp256k1::uint256 numKeys = rangeEnd.sub(rangeStart).add(1);
+    secp256k1::uint256 diff = numKeys.mod((uint32_t)count);
+    secp256k1::uint256 aligned = numKeys.sub(diff);
+    secp256k1::uint256 shareSize = aligned.div((uint32_t)count);
+
+    for(int i = 0; i < count; i++) {
+        secp256k1::uint256 startPos = rangeStart.add(shareSize.mul((uint32_t)i));
+        shares[i].start = startPos;
+
+        bool last = (i == count - 1);
+        if(!last && shareSize.isZero()) {
+            shares[i].end = startPos;
+            shares[i].empty = true;
+            continue;
+        }
+
+        if(!last) {
+            secp256k1::uint256 endPos = rangeStart.add(shareSize.mul((uint32_t)(i + 1))).sub(1);
+            if(startPos.cmp(endPos) > 0) {
+                shares[i].end = startPos;
+                shares[i].empty = true;
+            } else {
+                shares[i].end = endPos;
+                shares[i].empty = false;
+            }
+        } else {
+            shares[i].end = rangeEnd;
+            shares[i].empty = startPos.cmp(rangeEnd) > 0;
+        }
+    }
+}
+
+struct FinderRegistration {
+    int index;
+    KeyFinder *finder;
+
+    FinderRegistration(int idx, KeyFinder *f) : index(idx), finder(f)
+    {
+        std::lock_guard<std::mutex> lock(_stateMutex);
+        _finders[index] = finder;
+    }
+
+    ~FinderRegistration()
+    {
+        std::lock_guard<std::mutex> lock(_stateMutex);
+        if(index >= 0 && index < (int)_finders.size() && _finders[index] == finder) {
+            _finders[index] = NULL;
+        }
+    }
+};
+
+static void runDevice(int index)
+{
+    _jobIndex = index;
+    KeySearchDevice *device = NULL;
+
+    try {
+        DeviceJob &job = _jobs[index];
+        if(job.empty || job.nextKey.cmp(job.endKey) > 0) {
+            Logger::log(LogLevel::Info, "GPU " + util::format(job.info.id) + " has no keys left in its range");
+            std::lock_guard<std::mutex> lock(_stateMutex);
+            job.empty = true;
+            return;
+        }
+
+        int blocks = (int)_config.blocks;
+        int threads = (int)_config.threads;
+        int points = (int)_config.pointsPerThread;
+
+        if(_config.blocks > 0x7fffffffu) {
+            blocks = 0x7fffffff;
+        }
+        if(_config.threads > 0x7fffffffu) {
+            threads = 0x7fffffff;
+        }
+        if(_config.pointsPerThread > 0x7fffffffu) {
+            points = 0x7fffffff;
+        }
+
+#ifdef BUILD_CUDA
+        if(job.info.type == DeviceManager::DeviceType::CUDA) {
+            std::string fitErr;
+            if(!fitLaunchConfig((int)job.info.physicalId, blocks, threads, points, fitErr)) {
+                throw KeySearchException(fitErr);
+            }
+        } else
+#endif
+        {
+            if(blocks == 0) {
+                blocks = 32;
+            }
+            if(threads == 0) {
+                threads = 256;
+            }
+            if(points == 0) {
+                points = 128;
+            }
+            if(threads % 32 != 0) {
+                threads = (threads / 32) * 32;
+            }
+            if(threads < 32) {
+                throw KeySearchException("The number of threads must be a multiple of 32");
+            }
+            Logger::log(LogLevel::Info, job.info.name + " launch: "
+                + util::format(blocks) + " blocks, "
+                + util::format(threads) + " threads, "
+                + util::format(points) + " points");
+        }
+
+        Logger::log(LogLevel::Info, "GPU " + util::format(job.info.id) + " " + job.info.name
+            + " " + job.nextKey.toString() + " : " + job.endKey.toString());
+
+        device = getDeviceContext(job.info, blocks, threads, points);
+        if(device == NULL) {
+            throw KeySearchException("No implementation for this device");
+        }
+
+        KeyFinder finder(job.nextKey, job.endKey, _config.compression, device, _config.stride);
+        finder.setResultCallback(resultCallback);
+        finder.setStatusCallback(statusCallback);
+        finder.setStatusInterval(_config.statusInterval);
+
+        FinderRegistration registration(index, &finder);
+
+        finder.init();
+
+        if(!_config.targetsFile.empty()) {
+            finder.setTargets(_config.targetsFile);
+        } else {
+            finder.setTargets(_config.targets);
+        }
+
+        finder.run();
+
+        {
+            std::lock_guard<std::mutex> lock(_stateMutex);
+            job.nextKey = finder.getNextKey();
+            writeCheckpointUnlocked(true);
+        }
+    } catch(KeySearchException &ex) {
+        std::lock_guard<std::mutex> lock(_stateMutex);
+        _jobs[index].error = ex.msg;
+        Logger::log(LogLevel::Error, "GPU " + util::format(_jobs[index].info.id) + ": " + ex.msg);
+    } catch(std::string &err) {
+        std::lock_guard<std::mutex> lock(_stateMutex);
+        _jobs[index].error = err;
+        Logger::log(LogLevel::Error, "GPU " + util::format(_jobs[index].info.id) + ": " + err);
+    } catch(const std::exception &ex) {
+        std::lock_guard<std::mutex> lock(_stateMutex);
+        _jobs[index].error = ex.what();
+        Logger::log(LogLevel::Error, "GPU " + util::format(_jobs[index].info.id) + ": " + ex.what());
+    } catch(...) {
+        std::lock_guard<std::mutex> lock(_stateMutex);
+        _jobs[index].error = "unknown error";
+        Logger::log(LogLevel::Error, "GPU " + util::format(_jobs[index].info.id) + ": unknown error");
+    }
+
+    delete device;
 }
 
 int run()
 {
-    if(_config.device < 0 || _config.device >= _devices.size()) {
-        Logger::log(LogLevel::Error, "device " + util::format(_config.device) + " does not exist");
-        return 1;
-    }
-
-    Logger::log(LogLevel::Info, "Compression: " + getCompressionString(_config.compression));
-    Logger::log(LogLevel::Info, "Starting at: " + _config.nextKey.toString());
-    Logger::log(LogLevel::Info, "Ending at:   " + _config.endKey.toString());
-    Logger::log(LogLevel::Info, "Counting by: " + _config.stride.toString());
-
     try {
+        std::vector<DeviceManager::DeviceInfo> selected = selectDevices();
+        if(selected.empty()) {
+            Logger::log(LogLevel::Error, "No devices available");
+            return 1;
+        }
+
+        bool restore = _checkpointHasDevices;
+        if(restore && _checkpointNext.size() != selected.size()) {
+            restore = false;
+        }
+        if(restore) {
+            for(size_t i = 0; i < selected.size(); i++) {
+                if(_checkpointNext.find(selected[i].id) == _checkpointNext.end()) {
+                    restore = false;
+                    break;
+                }
+            }
+        }
+
+        std::vector<KeyspaceShare> shares;
+        if(restore) {
+            splitRange(_config.startKey, _config.endKey, (int)selected.size(), shares);
+        } else {
+            splitRange(_config.nextKey, _config.endKey, (int)selected.size(), shares);
+        }
+
+        _jobs.clear();
+        _jobs.resize(selected.size());
+        _finders.assign(selected.size(), (KeyFinder *)NULL);
+
+        uint64_t alreadyDone = 0;
+        for(size_t i = 0; i < selected.size(); i++) {
+            DeviceJob &job = _jobs[i];
+            job.info = selected[i];
+            job.startKey = shares[i].start;
+            job.endKey = shares[i].end;
+            job.nextKey = shares[i].start;
+            job.empty = shares[i].empty;
+            job.speed = 0;
+            job.keysThisRun = 0;
+            job.freeMemory = job.info.memory;
+            job.deviceMemory = job.info.memory;
+            job.targets = 0;
+            job.error.clear();
+
+            if(restore) {
+                std::map<int, secp256k1::uint256>::iterator it = _checkpointNext.find(job.info.id);
+                if(it != _checkpointNext.end() && !job.empty) {
+                    if(it->second.cmp(job.endKey) > 0) {
+                        job.nextKey = it->second;
+                        job.empty = true;
+                    } else if(it->second.cmp(job.startKey) > 0) {
+                        job.nextKey = it->second;
+                    }
+                }
+            }
+
+            if(!job.empty && job.nextKey.cmp(job.startKey) > 0) {
+                alreadyDone += job.nextKey.sub(job.startKey).toUint64();
+            }
+        }
+
+        if(restore) {
+            _config.totalkeys = alreadyDone;
+        }
+
+        Logger::log(LogLevel::Info, "Compression: " + getCompressionString(_config.compression));
+        Logger::log(LogLevel::Info, "Starting at: " + _config.nextKey.toString());
+        Logger::log(LogLevel::Info, "Ending at:   " + _config.endKey.toString());
+        Logger::log(LogLevel::Info, "Counting by: " + _config.stride.toString());
+        Logger::log(LogLevel::Info, "Using " + util::format((uint32_t)selected.size()) + " device" + (selected.size() == 1 ? "" : "s"));
 
         _lastUpdate = util::getSystemTime();
         _startTime = util::getSystemTime();
 
-        // Use default parameters if they have not been set
-        DeviceParameters params = getDefaultParameters(_devices[_config.device]);
-
-        if(_config.blocks == 0) {
-            _config.blocks = params.blocks;
+        std::vector<std::thread> workers;
+        for(size_t i = 0; i < selected.size(); i++) {
+            workers.push_back(std::thread(runDevice, (int)i));
+        }
+        for(size_t i = 0; i < workers.size(); i++) {
+            workers[i].join();
         }
 
-        if(_config.threads == 0) {
-            _config.threads = params.threads;
+        {
+            std::lock_guard<std::mutex> lock(_stateMutex);
+            writeCheckpointUnlocked(true);
         }
 
-        if(_config.pointsPerThread == 0) {
-            _config.pointsPerThread = params.pointsPerThread;
+        for(size_t i = 0; i < _jobs.size(); i++) {
+            if(_jobs[i].error.length() != 0) {
+                return 1;
+            }
         }
-
-        // Get device context
-        KeySearchDevice *d = getDeviceContext(_devices[_config.device], _config.blocks, _config.threads, _config.pointsPerThread);
-
-        KeyFinder f(_config.nextKey, _config.endKey, _config.compression, d, _config.stride);
-
-        f.setResultCallback(resultCallback);
-        f.setStatusInterval(_config.statusInterval);
-        f.setStatusCallback(statusCallback);
-
-        f.init();
-
-        if(!_config.targetsFile.empty()) {
-            f.setTargets(_config.targetsFile);
-        } else {
-            f.setTargets(_config.targets);
-        }
-
-        f.run();
-
-        delete d;
-    } catch(KeySearchException ex) {
-        Logger::log(LogLevel::Info, "Error: " + ex.msg);
+    } catch(std::string &err) {
+        Logger::log(LogLevel::Error, err);
+        return 1;
+    } catch(KeySearchException &ex) {
+        Logger::log(LogLevel::Error, ex.msg);
         return 1;
     }
 
@@ -557,6 +905,7 @@ int main(int argc, char **argv)
                 optPoints = true;
 			} else if(optArg.equals("-d", "--device")) {
 				_config.device = util::parseUInt32(optArg.arg);
+				_optDevice = true;
 			} else if(optArg.equals("-c", "--compressed")) {
 				optCompressed = true;
             } else if(optArg.equals("-u", "--uncompressed")) {
@@ -629,8 +978,7 @@ int main(int argc, char **argv)
         return 0;
     }
 
-	// Verify device exists
-	if(_config.device < 0 || _config.device >= _devices.size()) {
+	if(_optDevice && (_config.device < 0 || _config.device >= (int)_devices.size())) {
 		Logger::log(LogLevel::Error, "device " + util::format(_config.device) + " does not exist");
 		return 1;
 	}

@@ -15,13 +15,19 @@
 #include "CudaAtomicList.cuh"
 #include "CudaDeviceKeys.cuh"
 
+#include <map>
+#include <mutex>
+
 __constant__ unsigned int _INC_X[8];
 
 __constant__ unsigned int _INC_Y[8];
 
 __constant__ unsigned int *_CHAIN[1];
 
-static unsigned int *_chainBufferPtr = NULL;
+// One host pointer per CUDA device. Constant memory itself is already per device;
+// this map is only so a second device does not overwrite the pointer we need to free.
+static std::mutex _chainMutex;
+static std::map<int, unsigned int *> _chainByDevice;
 
 
 __device__ void doRMD160FinalRound(const unsigned int hIn[5], unsigned int hOut[5])
@@ -46,25 +52,64 @@ __device__ void doRMD160FinalRound(const unsigned int hIn[5], unsigned int hOut[
  */
 cudaError_t allocateChainBuf(unsigned int count)
 {
-    cudaError_t err = cudaMalloc(&_chainBufferPtr, count * sizeof(unsigned int) * 8);
-
+    int device = 0;
+    cudaError_t err = cudaGetDevice(&device);
     if(err) {
         return err;
     }
 
-    err = cudaMemcpyToSymbol(_CHAIN, &_chainBufferPtr, sizeof(unsigned int *));
+    unsigned int *ptr = NULL;
+    err = cudaMalloc(&ptr, (size_t)count * sizeof(unsigned int) * 8);
     if(err) {
-        cudaFree(_chainBufferPtr);
+        return err;
     }
 
-    return err;
+    err = cudaMemcpyToSymbol(_CHAIN, &ptr, sizeof(unsigned int *));
+    if(err) {
+        cudaFree(ptr);
+        return err;
+    }
+
+    unsigned int *previous = NULL;
+    {
+        std::lock_guard<std::mutex> lock(_chainMutex);
+        std::map<int, unsigned int *>::iterator it = _chainByDevice.find(device);
+        if(it != _chainByDevice.end()) {
+            previous = it->second;
+            it->second = ptr;
+        } else {
+            _chainByDevice.insert(std::make_pair(device, ptr));
+        }
+    }
+
+    if(previous != NULL && previous != ptr) {
+        cudaFree(previous);
+    }
+
+    return cudaSuccess;
 }
 
 void cleanupChainBuf()
 {
-    if(_chainBufferPtr != NULL) {
-        cudaFree(_chainBufferPtr);
-        _chainBufferPtr = NULL;
+    int device = 0;
+    cudaError_t err = cudaGetDevice(&device);
+    if(err) {
+        return;
+    }
+
+    unsigned int *ptr = NULL;
+    {
+        std::lock_guard<std::mutex> lock(_chainMutex);
+        std::map<int, unsigned int *>::iterator it = _chainByDevice.find(device);
+        if(it == _chainByDevice.end()) {
+            return;
+        }
+        ptr = it->second;
+        _chainByDevice.erase(it);
+    }
+
+    if(ptr != NULL) {
+        cudaFree(ptr);
     }
 }
 

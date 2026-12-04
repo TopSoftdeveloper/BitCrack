@@ -13,6 +13,11 @@ void CudaKeySearchDevice::cudaCall(cudaError_t err)
     }
 }
 
+void CudaKeySearchDevice::bindDevice()
+{
+    cudaCall(cudaSetDevice(_device));
+}
+
 CudaKeySearchDevice::CudaKeySearchDevice(int device, int threads, int pointsPerThread, int blocks)
 {
     cuda::CudaDeviceInfo info;
@@ -70,17 +75,26 @@ void CudaKeySearchDevice::init(const secp256k1::uint256 &start, int compression,
 
     _stride = stride;
 
-    cudaCall(cudaSetDevice(_device));
+    bindDevice();
 
-    // Block on kernel calls
-    cudaCall(cudaSetDeviceFlags(cudaDeviceScheduleBlockingSync));
+    // Block on kernel calls. fitLaunchConfig may already have created the context.
+    cudaError_t flagErr = cudaSetDeviceFlags(cudaDeviceScheduleBlockingSync);
+    if(flagErr == cudaErrorSetOnActiveProcess) {
+        cudaGetLastError();
+    } else {
+        cudaCall(flagErr);
+    }
 
     // Use a larger portion of shared memory for L1 cache
     cudaCall(cudaDeviceSetCacheConfig(cudaFuncCachePreferL1));
 
     generateStartingPoints();
 
-    cudaCall(allocateChainBuf(_threads * _blocks * _pointsPerThread));
+    uint64_t chainPoints = (uint64_t)_blocks * (uint64_t)_threads * (uint64_t)_pointsPerThread;
+    if(chainPoints > 0xffffffffull) {
+        throw KeySearchException("Grid is too large");
+    }
+    cudaCall(allocateChainBuf((unsigned int)chainPoints));
 
     // Set the incrementor
     secp256k1::ecpoint g = secp256k1::G();
@@ -99,7 +113,7 @@ void CudaKeySearchDevice::generateStartingPoints()
 
     std::vector<secp256k1::uint256> exponents;
 
-    Logger::log(LogLevel::Info, "Generating " + util::formatThousands(totalPoints) + " starting points (" + util::format("%.1f", (double)totalMemory / (double)(1024 * 1024)) + "MB)");
+    Logger::log(LogLevel::Info, _deviceName + ": generating " + util::formatThousands(totalPoints) + " starting points (" + util::format("%.1f", (double)totalMemory / (double)(1024 * 1024)) + "MB)");
 
     // Generate key pairs for k, k+1, k+2 ... k + <total points in parallel - 1>
     secp256k1::uint256 privKey = _startExponent;
@@ -119,12 +133,12 @@ void CudaKeySearchDevice::generateStartingPoints()
         cudaCall(_deviceKeys.doStep());
 
         if(((double)i / 256.0) * 100.0 >= pct) {
-            Logger::log(LogLevel::Info, util::format("%.1f%%", pct));
+            Logger::log(LogLevel::Info, _deviceName + ": " + util::format("%.1f%%", pct));
             pct += 10.0;
         }
     }
 
-    Logger::log(LogLevel::Info, "Done");
+    Logger::log(LogLevel::Info, _deviceName + ": starting points ready");
 
     _deviceKeys.clearPrivateKeys();
 }
@@ -132,6 +146,8 @@ void CudaKeySearchDevice::generateStartingPoints()
 
 void CudaKeySearchDevice::setTargets(const std::set<KeySearchTarget> &targets)
 {
+    bindDevice();
+
     _targets.clear();
     
     for(std::set<KeySearchTarget>::iterator i = targets.begin(); i != targets.end(); ++i) {
@@ -144,6 +160,8 @@ void CudaKeySearchDevice::setTargets(const std::set<KeySearchTarget> &targets)
 
 void CudaKeySearchDevice::doStep()
 {
+    bindDevice();
+
     uint64_t numKeys = (uint64_t)_blocks * _threads * _pointsPerThread;
 
     try {
@@ -173,6 +191,7 @@ std::string CudaKeySearchDevice::getDeviceName()
 
 void CudaKeySearchDevice::getMemoryInfo(uint64_t &freeMem, uint64_t &totalMem)
 {
+    bindDevice();
     cudaCall(cudaMemGetInfo(&freeMem, &totalMem));
 }
 
@@ -300,6 +319,8 @@ bool CudaKeySearchDevice::verifyKey(const secp256k1::uint256 &privateKey, const 
 
 size_t CudaKeySearchDevice::getResults(std::vector<KeySearchResult> &resultsOut)
 {
+    bindDevice();
+
     for(int i = 0; i < _results.size(); i++) {
         resultsOut.push_back(_results[i]);
     }

@@ -2,6 +2,7 @@
 #define _KEY_FINDER_H
 
 #include <stdint.h>
+#include <atomic>
 #include <vector>
 #include <set>
 #include "secp256k1.h"
@@ -29,8 +30,11 @@ private:
     secp256k1::uint256 _startKey;
     secp256k1::uint256 _endKey;
 
-	// Each index of each thread gets a flag to indicate if it found a valid hash
-	bool _running;
+	// Each index of each thread gets a flag to indicate if it found a valid hash.
+	// stop() is called from other device threads, so both flags are atomic.
+	// _stopRequested stays set so a stop that arrives before run() is not lost.
+	std::atomic<bool> _running;
+	std::atomic<bool> _stopRequested;
 
 	void(*_resultCallback)(KeySearchResult);
 	void(*_statusCallback)(KeySearchStatus);

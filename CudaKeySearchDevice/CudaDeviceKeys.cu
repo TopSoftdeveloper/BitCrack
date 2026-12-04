@@ -24,6 +24,27 @@ __device__ unsigned int *ec::getYPtr()
 
 __global__ void multiplyStepKernel(const unsigned int *privateKeys, int pointsPerThread, int step, unsigned int *chain, const unsigned int *gxPtr, const unsigned int *gyPtr);
 
+cudaError_t queryMultiplyStepLaunch(int threads, int &numRegs, int &blocksPerSm)
+{
+	cudaFuncAttributes attr;
+	cudaError_t err = cudaFuncGetAttributes(&attr, multiplyStepKernel);
+	if(err) {
+		return err;
+	}
+
+	numRegs = attr.numRegs;
+	blocksPerSm = 0;
+
+	err = cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocksPerSm, multiplyStepKernel, threads, (size_t)0);
+	if(err) {
+		blocksPerSm = 0;
+		cudaGetLastError();
+		return cudaSuccess;
+	}
+
+	return cudaSuccess;
+}
+
 
 int CudaDeviceKeys::getIndex(int block, int thread, int idx)
 {

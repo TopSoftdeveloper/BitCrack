@@ -37,6 +37,9 @@ KeyFinder::KeyFinder(const secp256k1::uint256 &startKey, const secp256k1::uint25
     _iterCount = 0;
 
     _stride = stride;
+
+	_running.store(false);
+	_stopRequested.store(false);
 }
 
 KeyFinder::~KeyFinder()
@@ -142,7 +145,8 @@ void KeyFinder::init()
 
 void KeyFinder::stop()
 {
-	_running = false;
+	_stopRequested.store(true);
+	_running.store(false);
 }
 
 void KeyFinder::removeTargetFromList(const unsigned int hash[5])
@@ -163,7 +167,11 @@ void KeyFinder::run()
 {
     uint64_t pointsPerIteration = _device->keysPerStep();
 
-	_running = true;
+	if(_stopRequested.load()) {
+		return;
+	}
+
+	_running.store(true);
 
 	util::Timer timer;
 
@@ -173,7 +181,7 @@ void KeyFinder::run()
 
 	_totalTime = 0;
 
-	while(_running) {
+	while(_running.load()) {
 
         _device->doStep();
         _iterCount++;
@@ -239,14 +247,14 @@ void KeyFinder::run()
 
         // Stop if there are no keys left
         if(_targets.size() == 0) {
-            Logger::log(LogLevel::Info, "No targets remaining");
-            _running = false;
+            Logger::log(LogLevel::Info, _device->getDeviceName() + ": no targets remaining");
+            _running.store(false);
         }
 
 		// Stop if we searched the entire range
         if(_device->getNextKey().cmp(_endKey) >= 0 || _device->getNextKey().cmp(_startKey) < 0) {
-            Logger::log(LogLevel::Info, "Reached end of keyspace");
-            _running = false;
+            Logger::log(LogLevel::Info, _device->getDeviceName() + ": reached end of keyspace");
+            _running.store(false);
         }
 	}
 }
