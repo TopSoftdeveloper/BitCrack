@@ -293,6 +293,10 @@ namespace util {
         size_t left = s.find_first_not_of(c);
         size_t right = s.find_last_not_of(c);
 
+        if(left == std::string::npos) {
+            return "";
+        }
+
         return s.substr(left, right - left + 1);
     }
 }
