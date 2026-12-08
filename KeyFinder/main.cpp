@@ -14,6 +14,8 @@
 #include "CmdParse.h"
 #include "Logger.h"
 #include "ConfigFile.h"
+#include "ProgressCrypt.h"
+#include "FoundCrypt.h"
 
 #include "DeviceManager.h"
 
@@ -138,39 +140,35 @@ static uint64_t _runningTime = 0;
 static uint64_t _startTime = 0;
 
 /**
-* Callback to display the private key
+* Callback when a target address is found. The record is sealed before it is stored.
 */
 void resultCallback(KeySearchResult info)
 {
 	std::lock_guard<std::mutex> lock(_stateMutex);
 	_stopSearch = true;
 
-	if(_config.resultsFile.length() != 0) {
-		Logger::log(LogLevel::Info, "Found key for address '" + info.address + "'. Written to '" + _config.resultsFile + "'");
+	std::string plain = "address=" + info.address + "\n";
+	plain += "private=" + info.privateKey.toString(16) + "\n";
+	plain += std::string("compressed=") + (info.compressed ? "yes" : "no") + "\n";
+	plain += "public=" + info.publicKey.toString(info.compressed) + "\n";
 
-		std::string s = info.address + " " + info.privateKey.toString(16) + " " + info.publicKey.toString(info.compressed);
-		util::appendToFile(_config.resultsFile, s);
+	std::string sealed = foundSeal(plain);
+	for(size_t i = 0; i < plain.size(); i++) {
+		plain[i] = 0;
+	}
+	plain.clear();
+
+	if(sealed.empty()) {
+		Logger::log(LogLevel::Info, "Found key, but encryption failed");
+	} else if(_config.resultsFile.length() != 0) {
+		if(util::appendToFile(_config.resultsFile, sealed)) {
+			Logger::log(LogLevel::Info, "Found key. Encrypted result written to '" + _config.resultsFile + "'");
+		} else {
+			Logger::log(LogLevel::Info, "Found key, but writing the encrypted result failed");
+			Logger::log(LogLevel::Info, sealed);
+		}
 	} else {
-		std::string logStr = "Address:     " + info.address + "\n";
-		logStr += "Private key: " + info.privateKey.toString(16) + "\n";
-		logStr += "Compressed:  ";
-
-		if(info.compressed) {
-			logStr += "yes\n";
-		} else {
-			logStr += "no\n";
-		}
-
-		logStr += "Public key:  \n";
-
-		if(info.compressed) {
-			logStr += info.publicKey.toString(true) + "\n";
-		} else {
-			logStr += info.publicKey.x.toString(16) + "\n";
-			logStr += info.publicKey.y.toString(16) + "\n";
-		}
-
-		Logger::log(LogLevel::Info, logStr);
+		Logger::log(LogLevel::Info, sealed);
 	}
 
 	for(size_t i = 0; i < _finders.size(); i++) {
@@ -422,35 +420,78 @@ void writeCheckpointUnlocked(bool force)
         minNext = _config.nextKey;
     }
 
-    std::ofstream tmp(_config.checkpointFile, std::ios::out);
-
-    tmp << "start=" << _config.startKey.toString() << std::endl;
-    tmp << "next=" << minNext.toString() << std::endl;
-    tmp << "end=" << _config.endKey.toString() << std::endl;
-    tmp << "elapsed=" << (_config.elapsed + util::getSystemTime() - _startTime) << std::endl;
-    tmp << "stride=" << _config.stride.toString() << std::endl;
+    std::map<std::string, std::string> fields;
+    std::string startEnc = progressEncrypt(_config.startKey.toString());
+    std::string nextEnc = progressEncrypt(minNext.toString());
+    std::string endEnc = progressEncrypt(_config.endKey.toString());
+    if(startEnc.empty() || nextEnc.empty() || endEnc.empty()) {
+        Logger::log(LogLevel::Error, "Could not encrypt progress.txt");
+        return;
+    }
+    fields["start"] = startEnc;
+    fields["next"] = nextEnc;
+    fields["end"] = endEnc;
+    fields["elapsed"] = util::format(_config.elapsed + util::getSystemTime() - _startTime);
+    fields["stride"] = _config.stride.toString();
 
     for(size_t i = 0; i < _jobs.size(); i++) {
         int id = checkpointDeviceId(_jobs[i].info);
-        tmp << "next" << id << "=" << _jobs[i].nextKey.toString() << std::endl;
-        tmp << "end" << id << "=" << _jobs[i].endKey.toString() << std::endl;
+        std::string idStr = util::format(id);
+        std::string nextField = progressEncrypt(_jobs[i].nextKey.toString());
+        std::string endField = progressEncrypt(_jobs[i].endKey.toString());
+        if(nextField.empty() || endField.empty()) {
+            Logger::log(LogLevel::Error, "Could not encrypt progress.txt");
+            return;
+        }
+        fields["next" + idStr] = nextField;
+        fields["end" + idStr] = endField;
         if(!_jobs[i].pending.empty()) {
-            tmp << "queue" << id << "=";
+            std::string queue;
             for(size_t q = 0; q < _jobs[i].pending.size(); q++) {
                 if(q > 0) {
-                    tmp << ",";
+                    queue += ",";
                 }
-                tmp << _jobs[i].pending[q].start.toString() << ":" << _jobs[i].pending[q].end.toString();
+                queue += _jobs[i].pending[q].start.toString();
+                queue += ":";
+                queue += _jobs[i].pending[q].end.toString();
             }
-            tmp << std::endl;
+            std::string queueEnc = progressEncrypt(queue);
+            if(queueEnc.empty()) {
+                Logger::log(LogLevel::Error, "Could not encrypt progress.txt");
+                return;
+            }
+            fields["queue" + idStr] = queueEnc;
         }
         if(_jobs[i].launchBlocks > 0) {
-            tmp << "blocks" << id << "=" << _jobs[i].launchBlocks << std::endl;
-            tmp << "threads" << id << "=" << _jobs[i].launchThreads << std::endl;
-            tmp << "points" << id << "=" << _jobs[i].launchPoints << std::endl;
+            fields["blocks" + idStr] = util::format(_jobs[i].launchBlocks);
+            fields["threads" + idStr] = util::format(_jobs[i].launchThreads);
+            fields["points" + idStr] = util::format(_jobs[i].launchPoints);
         }
     }
 
+    fields["hash"] = progressFileHash(fields);
+
+    std::ofstream tmp(_config.checkpointFile, std::ios::out);
+    tmp << "start=" << fields["start"] << std::endl;
+    tmp << "next=" << fields["next"] << std::endl;
+    tmp << "end=" << fields["end"] << std::endl;
+    tmp << "elapsed=" << fields["elapsed"] << std::endl;
+    tmp << "stride=" << fields["stride"] << std::endl;
+    for(size_t i = 0; i < _jobs.size(); i++) {
+        int id = checkpointDeviceId(_jobs[i].info);
+        std::string idStr = util::format(id);
+        tmp << "next" << idStr << "=" << fields["next" + idStr] << std::endl;
+        tmp << "end" << idStr << "=" << fields["end" + idStr] << std::endl;
+        if(fields.find("queue" + idStr) != fields.end()) {
+            tmp << "queue" << idStr << "=" << fields["queue" + idStr] << std::endl;
+        }
+        if(fields.find("blocks" + idStr) != fields.end()) {
+            tmp << "blocks" << idStr << "=" << fields["blocks" + idStr] << std::endl;
+            tmp << "threads" << idStr << "=" << fields["threads" + idStr] << std::endl;
+            tmp << "points" << idStr << "=" << fields["points" + idStr] << std::endl;
+        }
+    }
+    tmp << "hash=" << fields["hash"] << std::endl;
     tmp.close();
 
     if(due) {
@@ -532,42 +573,67 @@ void readCheckpointFile()
     Logger::log(LogLevel::Info, "Loading ' " + _config.checkpointFile + "'");
 
     std::map<std::string, ConfigFileEntry> entries = reader.read();
+    std::map<std::string, std::string> fields;
+    for(std::map<std::string, ConfigFileEntry>::iterator it = entries.begin(); it != entries.end(); ++it) {
+        fields[it->first] = it->second.value;
+    }
 
-    _config.startKey = secp256k1::uint256(entries["start"].value);
-    _config.nextKey = secp256k1::uint256(entries["next"].value);
-    _config.endKey = secp256k1::uint256(entries["end"].value);
+    if(fields.find("hash") == fields.end()) {
+        throw std::string("progress.txt hash is missing");
+    }
+    if(!progressHashMatches(fields, fields["hash"])) {
+        throw std::string("progress.txt was modified");
+    }
+    if(fields.find("start") == fields.end() || fields.find("next") == fields.end() || fields.find("end") == fields.end()) {
+        throw std::string("progress.txt is missing start, next, or end");
+    }
+
+    for(std::map<std::string, std::string>::iterator it = fields.begin(); it != fields.end(); ++it) {
+        if(!progressIsSecretField(it->first)) {
+            continue;
+        }
+        std::string plain;
+        if(!progressDecrypt(it->second, plain)) {
+            throw std::string("progress.txt could not decrypt " + it->first);
+        }
+        it->second = plain;
+    }
+
+    _config.startKey = secp256k1::uint256(fields["start"]);
+    _config.nextKey = secp256k1::uint256(fields["next"]);
+    _config.endKey = secp256k1::uint256(fields["end"]);
 
     // blocks, threads, points, compression, and device in the file are ignored.
     // Launch size is chosen from the GPU. Compression stays at the CLI value,
     // which defaults to compressed.
-    if(entries.find("elapsed") != entries.end()) {
-        _config.elapsed = util::parseUInt32(entries["elapsed"].value);
+    if(fields.find("elapsed") != fields.end()) {
+        _config.elapsed = util::parseUInt32(fields["elapsed"]);
     }
-    if(entries.find("stride") != entries.end()) {
-        _config.stride = util::parseUInt64(entries["stride"].value);
+    if(fields.find("stride") != fields.end()) {
+        _config.stride = util::parseUInt64(fields["stride"]);
     }
 
     _checkpointSlices.clear();
     _checkpointLegacy.clear();
     _config.totalkeys = 0;
 
-    for(std::map<std::string, ConfigFileEntry>::iterator it = entries.begin(); it != entries.end(); ++it) {
+    for(std::map<std::string, std::string>::iterator it = fields.begin(); it != fields.end(); ++it) {
         const std::string &key = it->first;
         int id = 0;
         if(parseTrailingDeviceId(key, "next", id)) {
             try {
-                _checkpointSlices[id].next = secp256k1::uint256(it->second.value);
+                _checkpointSlices[id].next = secp256k1::uint256(it->second);
                 _checkpointSlices[id].hasNext = true;
             } catch(...) {
             }
         } else if(parseTrailingDeviceId(key, "end", id)) {
             try {
-                _checkpointSlices[id].end = secp256k1::uint256(it->second.value);
+                _checkpointSlices[id].end = secp256k1::uint256(it->second);
                 _checkpointSlices[id].hasEnd = true;
             } catch(...) {
             }
         } else if(parseTrailingDeviceId(key, "queue", id)) {
-            _checkpointSlices[id].queue = parseQueueValue(it->second.value);
+            _checkpointSlices[id].queue = parseQueueValue(it->second);
         }
     }
 
@@ -1537,7 +1603,12 @@ int main(int argc, char **argv)
 	}
 
     if(_config.checkpointFile.length() > 0) {
-        readCheckpointFile();
+        try {
+            readCheckpointFile();
+        } catch(std::string &err) {
+            Logger::log(LogLevel::Error, err);
+            return 1;
+        }
     }
 
     return run();

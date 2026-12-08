@@ -37,6 +37,9 @@ std::map<std::string, ConfigFileEntry> ConfigFileReader::read()
     util::readLinesFromStream(_path, lines);
 
     for(int i = 0; i < lines.size(); i++) {
+        if(!lines[i].empty() && lines[i][lines[i].size() - 1] == '\r') {
+            lines[i].erase(lines[i].size() - 1);
+        }
         ConfigFileEntry e = readEntry(lines[i]);
         std::string k = util::toLower(e.key);
         entries[k] = e;
