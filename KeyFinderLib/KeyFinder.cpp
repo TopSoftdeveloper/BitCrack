@@ -40,6 +40,7 @@ KeyFinder::KeyFinder(const secp256k1::uint256 &startKey, const secp256k1::uint25
 
 	_running.store(false);
 	_stopRequested.store(false);
+	_helpWanted.store(false);
 }
 
 KeyFinder::~KeyFinder()
@@ -149,6 +150,11 @@ void KeyFinder::stop()
 	_running.store(false);
 }
 
+void KeyFinder::requestHelp()
+{
+	_helpWanted.store(true);
+}
+
 void KeyFinder::removeTargetFromList(const unsigned int hash[5])
 {
 	KeySearchTarget t(hash);
@@ -189,7 +195,8 @@ void KeyFinder::run()
 		// Update status
 		uint64_t t = timer.getTime();
 
-		if(t >= _statusInterval) {
+		if(t >= _statusInterval || _helpWanted.load()) {
+			_helpWanted.store(false);
 
 			KeySearchStatus info;
 
@@ -198,6 +205,9 @@ void KeyFinder::run()
 			_total += count;
 
 			double seconds = (double)t / 1000.0;
+			if(seconds <= 0) {
+				seconds = 0.001;
+			}
 
 			info.speed = (double)((double)count / seconds) / 1000000.0;
 

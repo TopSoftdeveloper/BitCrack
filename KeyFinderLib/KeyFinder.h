@@ -35,6 +35,7 @@ private:
 	// _stopRequested stays set so a stop that arrives before run() is not lost.
 	std::atomic<bool> _running;
 	std::atomic<bool> _stopRequested;
+	std::atomic<bool> _helpWanted;
 
 	void(*_resultCallback)(KeySearchResult);
 	void(*_statusCallback)(KeySearchStatus);
@@ -56,6 +57,8 @@ public:
 	void init();
 	void run();
 	void stop();
+	// Ask run() to report status on the next step so idle GPUs can share its range.
+	void requestHelp();
 
 	void setResultCallback(void(*callback)(KeySearchResult));
 	void setStatusCallback(void(*callback)(KeySearchStatus));

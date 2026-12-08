@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <thread>
 #include <mutex>
+#include <condition_variable>
 #include <map>
 #include <exception>
 
@@ -86,11 +87,12 @@ struct DeviceJob {
     int launchBlocks;
     int launchThreads;
     int launchPoints;
+    bool sliceActive;
     std::string error;
 
     DeviceJob()
         : empty(true), speed(0), keysThisRun(0), freeMemory(0), deviceMemory(0), targets(0),
-          launchBlocks(0), launchThreads(0), launchPoints(0)
+          launchBlocks(0), launchThreads(0), launchPoints(0), sliceActive(false)
     {
     }
 };
@@ -110,6 +112,7 @@ static RunConfig _config;
 std::vector<DeviceManager::DeviceInfo> _devices;
 
 static std::mutex _stateMutex;
+static std::condition_variable _workCv;
 static bool _stopSearch = false;
 static std::vector<DeviceJob> _jobs;
 static std::vector<KeyFinder *> _finders;
@@ -134,6 +137,7 @@ static std::map<int, SavedSlice> _checkpointSlices;
 static std::map<int, secp256k1::uint256> _checkpointLegacy;
 
 bool writeCheckpointUnlocked(bool force);
+bool rebalanceIdleDevices();
 
 static uint64_t _lastUpdate = 0;
 static uint64_t _runningTime = 0;
@@ -256,6 +260,11 @@ void statusCallback(KeySearchStatus info)
 		printf("Combined                  %s %s %s\n", formatSpeed(combinedSpeed).c_str(), totalStr.c_str(), timeStr.c_str());
 	}
 	fflush(stdout);
+
+	if(rebalanceIdleDevices()) {
+		writeCheckpointUnlocked(true);
+	}
+	_workCv.notify_all();
 
 	writeCheckpointUnlocked(false);
 }
@@ -1067,6 +1076,275 @@ static void logJobSlice(const DeviceJob &job, uint64_t weight)
     Logger::log(LogLevel::Info, msg);
 }
 
+static secp256k1::uint256 minShareSpan()
+{
+    return secp256k1::uint256((uint64_t)0x100000000ULL);
+}
+
+static bool jobHasActive(const DeviceJob &job)
+{
+    return !job.empty && job.nextKey.cmp(job.endKey) <= 0;
+}
+
+static bool jobHasWork(const DeviceJob &job)
+{
+    if(jobHasActive(job)) {
+        return true;
+    }
+    for(size_t i = 0; i < job.pending.size(); i++) {
+        if(job.pending[i].start.cmp(job.pending[i].end) <= 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static secp256k1::uint256 activeSpan(const DeviceJob &job)
+{
+    if(!jobHasActive(job)) {
+        return secp256k1::uint256(0);
+    }
+    return job.endKey.sub(job.nextKey).add(1);
+}
+
+static int largestPendingIndex(const DeviceJob &job, secp256k1::uint256 &spanOut)
+{
+    int best = -1;
+    spanOut = secp256k1::uint256(0);
+    for(size_t i = 0; i < job.pending.size(); i++) {
+        if(job.pending[i].start.cmp(job.pending[i].end) > 0) {
+            continue;
+        }
+        secp256k1::uint256 span = intervalSize(job.pending[i]);
+        if(best < 0 || span.cmp(spanOut) > 0) {
+            best = (int)i;
+            spanOut = span;
+        }
+    }
+    return best;
+}
+
+// The active cursor is safe to split once the finder is running on this thread,
+// or before a slice has been handed to a finder.
+static bool donorRangeIsStable(int donor)
+{
+    if(!_jobs[donor].sliceActive) {
+        return true;
+    }
+    return _jobIndex == donor && donor < (int)_finders.size() && _finders[donor] != NULL;
+}
+
+static secp256k1::uint256 offerableSpan(int donor)
+{
+    secp256k1::uint256 span(0);
+    if(donorRangeIsStable(donor)) {
+        span = activeSpan(_jobs[donor]);
+    }
+    secp256k1::uint256 pending(0);
+    largestPendingIndex(_jobs[donor], pending);
+    if(pending.cmp(span) > 0) {
+        return pending;
+    }
+    return span;
+}
+
+static secp256k1::uint256 potentialSpan(int donor)
+{
+    secp256k1::uint256 span = activeSpan(_jobs[donor]);
+    secp256k1::uint256 pending(0);
+    largestPendingIndex(_jobs[donor], pending);
+    if(pending.cmp(span) > 0) {
+        return pending;
+    }
+    return span;
+}
+
+static void assignInterval(DeviceJob &job, const secp256k1::uint256 &start, const secp256k1::uint256 &end)
+{
+    job.pending.clear();
+    job.startKey = start;
+    job.nextKey = start;
+    job.endKey = end;
+    job.empty = false;
+}
+
+static secp256k1::uint256 weightedPrefix(const secp256k1::uint256 &span, uint64_t keepWeight, uint64_t takeWeight)
+{
+    std::vector<uint64_t> weights;
+    weights.push_back(keepWeight == 0 ? 1 : keepWeight);
+    weights.push_back(takeWeight == 0 ? 1 : takeWeight);
+    std::vector<uint32_t> scaled;
+    uint32_t sum = scaleWeights(weights, scaled);
+    secp256k1::uint256 prefix = span.div(sum).mul(scaled[0]);
+    if(prefix.isZero()) {
+        prefix = secp256k1::uint256(1);
+    }
+    if(prefix.cmp(span) >= 0) {
+        prefix = span.sub(1);
+    }
+    return prefix;
+}
+
+static void logHelp(int idle, int donor, const secp256k1::uint256 &start, const secp256k1::uint256 &end)
+{
+    secp256k1::uint256 from = start;
+    secp256k1::uint256 to = end;
+    Logger::log(LogLevel::Info, "GPU " + util::format(checkpointDeviceId(_jobs[idle].info))
+        + " helping GPU " + util::format(checkpointDeviceId(_jobs[donor].info))
+        + " " + from.toString() + " : " + to.toString());
+}
+
+static bool splitActive(int donor, int idle)
+{
+    DeviceJob &src = _jobs[donor];
+    secp256k1::uint256 span = activeSpan(src);
+    if(span.cmp(minShareSpan()) <= 0) {
+        return false;
+    }
+
+    secp256k1::uint256 prefix = weightedPrefix(span, deviceWeight(src.info), deviceWeight(_jobs[idle].info));
+    secp256k1::uint256 idleStart = src.nextKey.add(prefix);
+    secp256k1::uint256 donorEnd = idleStart.sub(1);
+    secp256k1::uint256 idleEnd = src.endKey;
+    src.endKey = donorEnd;
+    assignInterval(_jobs[idle], idleStart, idleEnd);
+
+    if(src.sliceActive && donor < (int)_finders.size() && _finders[donor] != NULL) {
+        _finders[donor]->stop();
+    }
+
+    logHelp(idle, donor, idleStart, idleEnd);
+    return true;
+}
+
+static bool movePending(int donor, int idle)
+{
+    secp256k1::uint256 span(0);
+    int index = largestPendingIndex(_jobs[donor], span);
+    if(index < 0 || span.cmp(minShareSpan()) <= 0) {
+        return false;
+    }
+
+    WorkInterval iv = _jobs[donor].pending[index];
+    _jobs[donor].pending.erase(_jobs[donor].pending.begin() + index);
+    assignInterval(_jobs[idle], iv.start, iv.end);
+    logHelp(idle, donor, iv.start, iv.end);
+    return true;
+}
+
+static int pickDonor(int idle)
+{
+    int best = -1;
+    secp256k1::uint256 bestSpan(0);
+    for(size_t i = 0; i < _jobs.size(); i++) {
+        if((int)i == idle || !_jobs[i].error.empty()) {
+            continue;
+        }
+        secp256k1::uint256 span = offerableSpan((int)i);
+        if(span.cmp(minShareSpan()) <= 0) {
+            continue;
+        }
+        if(best < 0 || span.cmp(bestSpan) > 0) {
+            best = (int)i;
+            bestSpan = span;
+        }
+    }
+    return best;
+}
+
+static bool giveWork(int donor, int idle)
+{
+    secp256k1::uint256 span(0);
+    if(donorRangeIsStable(donor)) {
+        span = activeSpan(_jobs[donor]);
+    }
+    secp256k1::uint256 pending(0);
+    largestPendingIndex(_jobs[donor], pending);
+    if(span.cmp(minShareSpan()) > 0 && span.cmp(pending) >= 0) {
+        return splitActive(donor, idle);
+    }
+    if(pending.cmp(minShareSpan()) > 0) {
+        return movePending(donor, idle);
+    }
+    return false;
+}
+
+bool rebalanceIdleDevices()
+{
+    if(_stopSearch) {
+        return false;
+    }
+
+    bool changed = false;
+    bool progress = true;
+    while(progress) {
+        progress = false;
+        for(size_t idle = 0; idle < _jobs.size(); idle++) {
+            if(!_jobs[idle].error.empty() || jobHasWork(_jobs[idle])) {
+                continue;
+            }
+            int donor = pickDonor((int)idle);
+            if(donor < 0) {
+                continue;
+            }
+            if(giveWork(donor, (int)idle)) {
+                changed = true;
+                progress = true;
+            }
+        }
+    }
+    return changed;
+}
+
+static bool otherDevicesHaveWork(int self)
+{
+    for(size_t i = 0; i < _jobs.size(); i++) {
+        if((int)i == self || !_jobs[i].error.empty()) {
+            continue;
+        }
+        if(_jobs[i].sliceActive || jobHasWork(_jobs[i])) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool hasShareableWork(int self)
+{
+    for(size_t i = 0; i < _jobs.size(); i++) {
+        if((int)i == self || !_jobs[i].error.empty()) {
+            continue;
+        }
+        if(potentialSpan((int)i).cmp(minShareSpan()) > 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool waitForSharedWork(std::unique_lock<std::mutex> &lock, int self)
+{
+    while(!_stopSearch) {
+        if(rebalanceIdleDevices()) {
+            writeCheckpointUnlocked(true);
+            _workCv.notify_all();
+        }
+        if(jobHasWork(_jobs[self])) {
+            return true;
+        }
+        if(!otherDevicesHaveWork(self) || !hasShareableWork(self)) {
+            return false;
+        }
+        for(size_t i = 0; i < _finders.size(); i++) {
+            if((int)i != self && _finders[i] != NULL) {
+                _finders[i]->requestHelp();
+            }
+        }
+        _workCv.wait(lock);
+    }
+    return false;
+}
+
 struct FinderRegistration {
     int index;
     KeyFinder *finder;
@@ -1075,6 +1353,7 @@ struct FinderRegistration {
     {
         std::lock_guard<std::mutex> lock(_stateMutex);
         _finders[index] = finder;
+        _workCv.notify_all();
     }
 
     ~FinderRegistration()
@@ -1083,6 +1362,7 @@ struct FinderRegistration {
         if(index >= 0 && index < (int)_finders.size() && _finders[index] == finder) {
             _finders[index] = NULL;
         }
+        _workCv.notify_all();
     }
 };
 
@@ -1149,24 +1429,27 @@ static void runDevice(int index)
             secp256k1::uint256 sliceNext;
             secp256k1::uint256 sliceEnd;
             {
-                std::lock_guard<std::mutex> lock(_stateMutex);
+                std::unique_lock<std::mutex> lock(_stateMutex);
                 if(_stopSearch) {
                     break;
                 }
-                if(job.empty || job.nextKey.cmp(job.endKey) > 0) {
-                    if(!job.pending.empty()) {
-                        WorkInterval iv = job.pending[0];
-                        job.pending.erase(job.pending.begin());
-                        job.startKey = iv.start;
-                        job.nextKey = iv.start;
-                        job.endKey = iv.end;
-                        job.empty = false;
-                    } else {
+                while(!jobHasWork(job)) {
+                    if(!waitForSharedWork(lock, index)) {
                         job.empty = true;
                         Logger::log(LogLevel::Info, "GPU " + util::format(checkpointDeviceId(job.info)) + " has no keys left in its range");
+                        _workCv.notify_all();
                         break;
                     }
                 }
+                if(_stopSearch || !jobHasWork(job)) {
+                    break;
+                }
+                if(!jobHasActive(job)) {
+                    WorkInterval iv = job.pending[0];
+                    job.pending.erase(job.pending.begin());
+                    assignInterval(job, iv.start, iv.end);
+                }
+                job.sliceActive = true;
                 sliceNext = job.nextKey;
                 sliceEnd = job.endKey;
             }
@@ -1179,7 +1462,7 @@ static void runDevice(int index)
                 throw KeySearchException("No implementation for this device");
             }
 
-            bool stoppedEarly = false;
+            bool keepGoing = false;
             {
                 KeyFinder finder(sliceNext, sliceEnd, _config.compression, device, _config.stride);
                 finder.setResultCallback(resultCallback);
@@ -1199,33 +1482,45 @@ static void runDevice(int index)
                 finder.run();
 
                 std::lock_guard<std::mutex> lock(_stateMutex);
+                job.sliceActive = false;
                 job.nextKey = finder.getNextKey();
+                bool reachedEnd = job.nextKey.cmp(sliceEnd) >= 0;
+                bool shrunk = job.endKey.cmp(sliceEnd) < 0;
+                keepGoing = !_stopSearch && (reachedEnd || shrunk);
                 writeCheckpointUnlocked(true);
-                stoppedEarly = _stopSearch || job.nextKey.cmp(sliceEnd) <= 0;
+                _workCv.notify_all();
             }
 
             delete device;
             device = NULL;
 
-            if(stoppedEarly) {
+            if(!keepGoing) {
                 break;
             }
         }
     } catch(KeySearchException &ex) {
         std::lock_guard<std::mutex> lock(_stateMutex);
+        _jobs[index].sliceActive = false;
         _jobs[index].error = ex.msg;
+        _workCv.notify_all();
         Logger::log(LogLevel::Error, "GPU " + util::format(_jobs[index].info.id) + ": " + ex.msg);
     } catch(std::string &err) {
         std::lock_guard<std::mutex> lock(_stateMutex);
+        _jobs[index].sliceActive = false;
         _jobs[index].error = err;
+        _workCv.notify_all();
         Logger::log(LogLevel::Error, "GPU " + util::format(_jobs[index].info.id) + ": " + err);
     } catch(const std::exception &ex) {
         std::lock_guard<std::mutex> lock(_stateMutex);
+        _jobs[index].sliceActive = false;
         _jobs[index].error = ex.what();
+        _workCv.notify_all();
         Logger::log(LogLevel::Error, "GPU " + util::format(_jobs[index].info.id) + ": " + ex.what());
     } catch(...) {
         std::lock_guard<std::mutex> lock(_stateMutex);
+        _jobs[index].sliceActive = false;
         _jobs[index].error = "unknown error";
+        _workCv.notify_all();
         Logger::log(LogLevel::Error, "GPU " + util::format(_jobs[index].info.id) + ": unknown error");
     }
 
