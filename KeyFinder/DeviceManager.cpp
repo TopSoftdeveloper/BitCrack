@@ -27,6 +27,10 @@ std::vector<DeviceManager::DeviceInfo> DeviceManager::getDevices()
             device.physicalId = cudaDevices[i].id;
             device.memory = cudaDevices[i].mem;
             device.computeUnits = cudaDevices[i].mpCount;
+            device.cudaMajor = cudaDevices[i].major;
+            device.cudaMinor = cudaDevices[i].minor;
+            device.cudaCores = cudaDevices[i].cores;
+            device.clockKHz = cudaDevices[i].clockKHz;
             devices.push_back(device);
 
             deviceId++;
@@ -49,6 +53,10 @@ std::vector<DeviceManager::DeviceInfo> DeviceManager::getDevices()
             device.physicalId = (uint64_t)clDevices[i].id;
             device.memory = clDevices[i].mem;
             device.computeUnits = clDevices[i].cores;
+            device.cudaMajor = 0;
+            device.cudaMinor = 0;
+            device.cudaCores = 0;
+            device.clockKHz = 0;
             devices.push_back(device);
             deviceId++;
         }

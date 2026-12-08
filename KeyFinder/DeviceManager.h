@@ -41,6 +41,7 @@ typedef struct {
     int cudaMajor;
     int cudaMinor;
     int cudaCores;
+    int clockKHz;
 }DeviceInfo;
 
 std::vector<DeviceInfo> getDevices();

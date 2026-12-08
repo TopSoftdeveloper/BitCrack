@@ -1,6 +1,7 @@
 #include <stdio.h>
 #include <fstream>
 #include <iostream>
+#include <algorithm>
 #include <thread>
 #include <mutex>
 #include <map>
@@ -62,21 +63,32 @@ typedef struct {
     bool follow = false;
 }RunConfig;
 
+struct WorkInterval {
+    secp256k1::uint256 start;
+    secp256k1::uint256 end;
+};
+
 struct DeviceJob {
     DeviceManager::DeviceInfo info;
     secp256k1::uint256 startKey;
     secp256k1::uint256 endKey;
     secp256k1::uint256 nextKey;
+    // Extra unfinished pieces for this GPU. The active piece is nextKey..endKey.
+    std::vector<WorkInterval> pending;
     bool empty;
     double speed;
     uint64_t keysThisRun;
     uint64_t freeMemory;
     uint64_t deviceMemory;
     uint64_t targets;
+    int launchBlocks;
+    int launchThreads;
+    int launchPoints;
     std::string error;
 
     DeviceJob()
-        : empty(true), speed(0), keysThisRun(0), freeMemory(0), deviceMemory(0), targets(0)
+        : empty(true), speed(0), keysThisRun(0), freeMemory(0), deviceMemory(0), targets(0),
+          launchBlocks(0), launchThreads(0), launchPoints(0)
     {
     }
 };
@@ -96,12 +108,28 @@ static RunConfig _config;
 std::vector<DeviceManager::DeviceInfo> _devices;
 
 static std::mutex _stateMutex;
+static bool _stopSearch = false;
 static std::vector<DeviceJob> _jobs;
 static std::vector<KeyFinder *> _finders;
 static thread_local int _jobIndex = -1;
 static bool _optDevice = false;
-static std::map<int, secp256k1::uint256> _checkpointNext;
-static bool _checkpointHasDevices = false;
+
+struct SavedSlice {
+    bool hasNext;
+    bool hasEnd;
+    secp256k1::uint256 next;
+    secp256k1::uint256 end;
+    std::vector<WorkInterval> queue;
+
+    SavedSlice()
+        : hasNext(false), hasEnd(false)
+    {
+    }
+};
+
+// Slices loaded from next{id}/end{id}. Legacy next.{id} lines without an end live in _checkpointLegacy.
+static std::map<int, SavedSlice> _checkpointSlices;
+static std::map<int, secp256k1::uint256> _checkpointLegacy;
 
 void writeCheckpointUnlocked(bool force);
 
@@ -115,6 +143,7 @@ static uint64_t _startTime = 0;
 void resultCallback(KeySearchResult info)
 {
 	std::lock_guard<std::mutex> lock(_stateMutex);
+	_stopSearch = true;
 
 	// Report 2*key+1 instead of the raw private key.
 	secp256k1::uint256 reportedKey = info.privateKey.mul(2).add(1);
@@ -361,6 +390,14 @@ static std::string getCompressionString(int mode)
     throw std::string("Invalid compression setting '" + util::format(mode) + "'");
 }
 
+static int checkpointDeviceId(const DeviceManager::DeviceInfo &info)
+{
+    if(info.type == DeviceManager::DeviceType::CUDA) {
+        return (int)info.physicalId;
+    }
+    return info.id;
+}
+
 void writeCheckpointUnlocked(bool force)
 {
     if(_config.checkpointFile.length() == 0) {
@@ -376,7 +413,7 @@ void writeCheckpointUnlocked(bool force)
     secp256k1::uint256 minNext = _config.endKey;
     bool haveNext = false;
     for(size_t i = 0; i < _jobs.size(); i++) {
-        if(_jobs[i].empty) {
+        if(_jobs[i].empty || _jobs[i].nextKey.cmp(_jobs[i].endKey) > 0) {
             continue;
         }
         if(!haveNext || _jobs[i].nextKey.cmp(minNext) < 0) {
@@ -393,20 +430,28 @@ void writeCheckpointUnlocked(bool force)
     tmp << "start=" << _config.startKey.toString() << std::endl;
     tmp << "next=" << minNext.toString() << std::endl;
     tmp << "end=" << _config.endKey.toString() << std::endl;
-    tmp << "blocks=" << _config.blocks << std::endl;
-    tmp << "threads=" << _config.threads << std::endl;
-    tmp << "points=" << _config.pointsPerThread << std::endl;
-    tmp << "compression=" << getCompressionString(_config.compression) << std::endl;
-    if(_optDevice) {
-        tmp << "device=" << _config.device << std::endl;
-    } else {
-        tmp << "device=all" << std::endl;
-    }
     tmp << "elapsed=" << (_config.elapsed + util::getSystemTime() - _startTime) << std::endl;
     tmp << "stride=" << _config.stride.toString() << std::endl;
 
     for(size_t i = 0; i < _jobs.size(); i++) {
-        tmp << "next." << _jobs[i].info.id << "=" << _jobs[i].nextKey.toString() << std::endl;
+        int id = checkpointDeviceId(_jobs[i].info);
+        tmp << "next" << id << "=" << _jobs[i].nextKey.toString() << std::endl;
+        tmp << "end" << id << "=" << _jobs[i].endKey.toString() << std::endl;
+        if(!_jobs[i].pending.empty()) {
+            tmp << "queue" << id << "=";
+            for(size_t q = 0; q < _jobs[i].pending.size(); q++) {
+                if(q > 0) {
+                    tmp << ",";
+                }
+                tmp << _jobs[i].pending[q].start.toString() << ":" << _jobs[i].pending[q].end.toString();
+            }
+            tmp << std::endl;
+        }
+        if(_jobs[i].launchBlocks > 0) {
+            tmp << "blocks" << id << "=" << _jobs[i].launchBlocks << std::endl;
+            tmp << "threads" << id << "=" << _jobs[i].launchThreads << std::endl;
+            tmp << "points" << id << "=" << _jobs[i].launchPoints << std::endl;
+        }
     }
 
     tmp.close();
@@ -415,6 +460,64 @@ void writeCheckpointUnlocked(bool force)
         Logger::log(LogLevel::Info, "Checkpoint");
     }
     _lastUpdate = t;
+}
+
+static bool parseTrailingDeviceId(const std::string &key, const std::string &prefix, int &id)
+{
+    if(key.size() <= prefix.size() || key.compare(0, prefix.size(), prefix) != 0) {
+        return false;
+    }
+
+    std::string rest = key.substr(prefix.size());
+    if(!rest.empty() && rest[0] == '.') {
+        rest = rest.substr(1);
+    }
+    if(rest.empty()) {
+        return false;
+    }
+
+    for(size_t i = 0; i < rest.size(); i++) {
+        if(rest[i] < '0' || rest[i] > '9') {
+            return false;
+        }
+    }
+
+    try {
+        id = (int)util::parseUInt32(rest);
+    } catch(...) {
+        return false;
+    }
+
+    return true;
+}
+
+static std::vector<WorkInterval> parseQueueValue(const std::string &value)
+{
+    std::vector<WorkInterval> out;
+    size_t pos = 0;
+
+    while(pos < value.size()) {
+        size_t comma = value.find(',', pos);
+        std::string part = value.substr(pos, comma == std::string::npos ? std::string::npos : comma - pos);
+        pos = (comma == std::string::npos) ? value.size() : comma + 1;
+
+        size_t colon = part.find(':');
+        if(colon == std::string::npos || colon == 0 || colon + 1 >= part.size()) {
+            continue;
+        }
+
+        try {
+            WorkInterval iv;
+            iv.start = secp256k1::uint256(part.substr(0, colon));
+            iv.end = secp256k1::uint256(part.substr(colon + 1));
+            if(iv.start.cmp(iv.end) <= 0) {
+                out.push_back(iv);
+            }
+        } catch(...) {
+        }
+    }
+
+    return out;
 }
 
 void readCheckpointFile()
@@ -437,18 +540,9 @@ void readCheckpointFile()
     _config.nextKey = secp256k1::uint256(entries["next"].value);
     _config.endKey = secp256k1::uint256(entries["end"].value);
 
-    if(_config.threads == 0 && entries.find("threads") != entries.end()) {
-        _config.threads = util::parseUInt32(entries["threads"].value);
-    }
-    if(_config.blocks == 0 && entries.find("blocks") != entries.end()) {
-        _config.blocks = util::parseUInt32(entries["blocks"].value);
-    }
-    if(_config.pointsPerThread == 0 && entries.find("points") != entries.end()) {
-        _config.pointsPerThread = util::parseUInt32(entries["points"].value);
-    }
-    if(entries.find("compression") != entries.end()) {
-        _config.compression = parseCompressionString(entries["compression"].value);
-    }
+    // blocks, threads, points, compression, and device in the file are ignored.
+    // Launch size is chosen from the GPU. Compression stays at the CLI value,
+    // which defaults to compressed.
     if(entries.find("elapsed") != entries.end()) {
         _config.elapsed = util::parseUInt32(entries["elapsed"].value);
     }
@@ -456,21 +550,44 @@ void readCheckpointFile()
         _config.stride = util::parseUInt64(entries["stride"].value);
     }
 
-    _checkpointNext.clear();
-    _checkpointHasDevices = false;
+    _checkpointSlices.clear();
+    _checkpointLegacy.clear();
+    _config.totalkeys = 0;
+
     for(std::map<std::string, ConfigFileEntry>::iterator it = entries.begin(); it != entries.end(); ++it) {
         const std::string &key = it->first;
-        if(key.size() > 5 && key.compare(0, 5, "next.") == 0) {
+        int id = 0;
+        if(parseTrailingDeviceId(key, "next", id)) {
             try {
-                int id = (int)util::parseUInt32(key.substr(5));
-                _checkpointNext[id] = secp256k1::uint256(it->second.value);
-                _checkpointHasDevices = true;
+                _checkpointSlices[id].next = secp256k1::uint256(it->second.value);
+                _checkpointSlices[id].hasNext = true;
             } catch(...) {
             }
+        } else if(parseTrailingDeviceId(key, "end", id)) {
+            try {
+                _checkpointSlices[id].end = secp256k1::uint256(it->second.value);
+                _checkpointSlices[id].hasEnd = true;
+            } catch(...) {
+            }
+        } else if(parseTrailingDeviceId(key, "queue", id)) {
+            _checkpointSlices[id].queue = parseQueueValue(it->second.value);
         }
     }
 
-    _config.totalkeys = (_config.nextKey - _config.startKey).toUint64();
+    for(std::map<int, SavedSlice>::iterator it = _checkpointSlices.begin(); it != _checkpointSlices.end(); ) {
+        if(it->second.hasNext && !it->second.hasEnd) {
+            _checkpointLegacy[it->first] = it->second.next;
+            std::map<int, SavedSlice>::iterator drop = it;
+            ++it;
+            _checkpointSlices.erase(drop);
+        } else if(!it->second.hasNext || !it->second.hasEnd) {
+            std::map<int, SavedSlice>::iterator drop = it;
+            ++it;
+            _checkpointSlices.erase(drop);
+        } else {
+            ++it;
+        }
+    }
 }
 
 static std::vector<DeviceManager::DeviceInfo> selectDevices()
@@ -553,6 +670,315 @@ static void splitRange(const secp256k1::uint256 &rangeStart, const secp256k1::ui
     }
 }
 
+static uint64_t deviceWeight(const DeviceManager::DeviceInfo &info)
+{
+    uint64_t sms = info.computeUnits > 0 ? (uint64_t)info.computeUnits : 1;
+    uint64_t cores = 1;
+    uint64_t clock = 1;
+
+    if(info.type == DeviceManager::DeviceType::CUDA) {
+        cores = info.cudaCores > 0 ? (uint64_t)info.cudaCores : 1;
+        clock = info.clockKHz > 0 ? (uint64_t)info.clockKHz : 1;
+    }
+
+    return sms * cores * clock;
+}
+
+static uint32_t scaleWeights(const std::vector<uint64_t> &weights, std::vector<uint32_t> &scaled)
+{
+    scaled.assign(weights.size(), 1);
+    if(weights.empty()) {
+        return 1;
+    }
+
+    uint64_t sum = 0;
+    for(size_t i = 0; i < weights.size(); i++) {
+        uint64_t w = weights[i] == 0 ? 1 : weights[i];
+        sum += w;
+    }
+    if(sum == 0) {
+        sum = 1;
+    }
+
+    uint64_t divisor = 1;
+    if(sum > 0xffffffffull) {
+        divisor = (sum + 0xffffffffull - 1) / 0xffffffffull;
+    }
+
+    uint64_t total = 0;
+    for(size_t i = 0; i < weights.size(); i++) {
+        uint64_t w = weights[i] == 0 ? 1 : weights[i];
+        uint64_t piece = w / divisor;
+        if(piece == 0) {
+            piece = 1;
+        }
+        if(piece > 0xffffffffull) {
+            piece = 0xffffffffull;
+        }
+        scaled[i] = (uint32_t)piece;
+        total += piece;
+    }
+
+    while(total > 0xffffffffull) {
+        uint64_t next = 0;
+        bool reduced = false;
+        for(size_t i = 0; i < scaled.size(); i++) {
+            if(scaled[i] > 1) {
+                scaled[i] = scaled[i] / 2;
+                if(scaled[i] == 0) {
+                    scaled[i] = 1;
+                }
+                reduced = true;
+            }
+            next += scaled[i];
+        }
+        total = next;
+        if(!reduced) {
+            break;
+        }
+    }
+
+    if(total == 0) {
+        scaled[0] = 1;
+        total = 1;
+    }
+
+    return (uint32_t)total;
+}
+
+static bool intervalLess(const WorkInterval &a, const WorkInterval &b)
+{
+    int cmp = a.start.cmp(b.start);
+    if(cmp == 0) {
+        return a.end.cmp(b.end) < 0;
+    }
+    return cmp < 0;
+}
+
+static secp256k1::uint256 intervalSize(const WorkInterval &iv)
+{
+    return iv.end.sub(iv.start).add(1);
+}
+
+static std::vector<WorkInterval> normalizeIntervals(std::vector<WorkInterval> items)
+{
+    std::sort(items.begin(), items.end(), intervalLess);
+
+    std::vector<WorkInterval> out;
+    for(size_t i = 0; i < items.size(); i++) {
+        if(items[i].start.cmp(items[i].end) > 0) {
+            continue;
+        }
+        if(out.empty()) {
+            out.push_back(items[i]);
+            continue;
+        }
+
+        WorkInterval &back = out.back();
+        secp256k1::uint256 nextAfter = back.end.add(1);
+        if(items[i].start.cmp(nextAfter) <= 0) {
+            if(items[i].end.cmp(back.end) > 0) {
+                back.end = items[i].end;
+            }
+        } else {
+            out.push_back(items[i]);
+        }
+    }
+
+    return out;
+}
+
+static void distributeIntervals(std::vector<WorkInterval> pending, const std::vector<uint64_t> &weights, std::vector<std::vector<WorkInterval> > &out)
+{
+    int count = (int)weights.size();
+    out.clear();
+    out.resize(count);
+
+    if(count <= 0) {
+        return;
+    }
+
+    pending = normalizeIntervals(pending);
+
+    secp256k1::uint256 total(0);
+    for(size_t i = 0; i < pending.size(); i++) {
+        total = total.add(intervalSize(pending[i]));
+    }
+    if(total.isZero()) {
+        return;
+    }
+
+    std::vector<uint32_t> scaled;
+    uint32_t scaleSum = scaleWeights(weights, scaled);
+    secp256k1::uint256 consumed(0);
+
+    for(int i = 0; i < count; i++) {
+        secp256k1::uint256 remain = total.sub(consumed);
+        secp256k1::uint256 quota = remain;
+        if(i + 1 < count) {
+            quota = total.mul(scaled[i]).div(scaleSum);
+            if(quota.cmp(remain) > 0) {
+                quota = remain;
+            }
+        }
+
+        secp256k1::uint256 taken(0);
+        while(!quota.isZero() && !pending.empty()) {
+            WorkInterval &iv = pending[0];
+            secp256k1::uint256 size = intervalSize(iv);
+            if(size.cmp(quota) <= 0) {
+                out[i].push_back(iv);
+                quota = quota.sub(size);
+                taken = taken.add(size);
+                pending.erase(pending.begin());
+            } else {
+                WorkInterval piece;
+                piece.start = iv.start;
+                piece.end = iv.start.add(quota).sub(1);
+                out[i].push_back(piece);
+                iv.start = piece.end.add(1);
+                taken = taken.add(quota);
+                quota = secp256k1::uint256(0);
+            }
+        }
+
+        consumed = consumed.add(taken);
+    }
+}
+
+static void setJobIdle(DeviceJob &job)
+{
+    secp256k1::uint256 maxValue = secp256k1::uint256(0).sub(1);
+    job.pending.clear();
+    job.empty = true;
+    job.startKey = _config.startKey;
+    if(_config.startKey.cmp(maxValue) == 0) {
+        job.nextKey = _config.startKey;
+        job.endKey = _config.startKey.sub(1);
+    } else {
+        job.endKey = _config.startKey;
+        job.nextKey = _config.startKey.add(1);
+    }
+}
+
+static void setJobFromParts(DeviceJob &job, const std::vector<WorkInterval> &parts)
+{
+    job.pending.clear();
+
+    std::vector<WorkInterval> usable;
+    for(size_t i = 0; i < parts.size(); i++) {
+        if(parts[i].start.cmp(parts[i].end) <= 0) {
+            usable.push_back(parts[i]);
+        }
+    }
+
+    if(usable.empty()) {
+        setJobIdle(job);
+        return;
+    }
+
+    job.startKey = usable[0].start;
+    job.nextKey = usable[0].start;
+    job.endKey = usable[0].end;
+    job.empty = false;
+    for(size_t i = 1; i < usable.size(); i++) {
+        job.pending.push_back(usable[i]);
+    }
+}
+
+static void setJobFromSaved(DeviceJob &job, const SavedSlice &saved)
+{
+    job.pending = saved.queue;
+    job.startKey = saved.next;
+    job.nextKey = saved.next;
+    job.endKey = saved.end;
+
+    if(saved.next.cmp(saved.end) > 0) {
+        if(!job.pending.empty()) {
+            WorkInterval iv = job.pending[0];
+            job.pending.erase(job.pending.begin());
+            job.startKey = iv.start;
+            job.nextKey = iv.start;
+            job.endKey = iv.end;
+            job.empty = false;
+        } else {
+            job.empty = true;
+        }
+    } else {
+        job.empty = false;
+    }
+}
+
+static bool deviceIsSelected(const std::vector<DeviceManager::DeviceInfo> &selected, int id)
+{
+    for(size_t i = 0; i < selected.size(); i++) {
+        if(checkpointDeviceId(selected[i]) == id) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool sameDeviceSet(const std::vector<DeviceManager::DeviceInfo> &selected)
+{
+    if(_checkpointSlices.empty() || _checkpointSlices.size() != selected.size()) {
+        return false;
+    }
+
+    for(size_t i = 0; i < selected.size(); i++) {
+        if(_checkpointSlices.find(checkpointDeviceId(selected[i])) == _checkpointSlices.end()) {
+            return false;
+        }
+    }
+
+    for(std::map<int, SavedSlice>::iterator it = _checkpointSlices.begin(); it != _checkpointSlices.end(); ++it) {
+        if(!deviceIsSelected(selected, it->first)) {
+            return false;
+        }
+    }
+
+    return true;
+}
+
+static bool legacyDeviceSet(const std::vector<DeviceManager::DeviceInfo> &selected)
+{
+    if(!_checkpointSlices.empty() || _checkpointLegacy.empty() || _checkpointLegacy.size() != selected.size()) {
+        return false;
+    }
+
+    for(size_t i = 0; i < selected.size(); i++) {
+        if(_checkpointLegacy.find(checkpointDeviceId(selected[i])) == _checkpointLegacy.end()) {
+            return false;
+        }
+    }
+
+    for(std::map<int, secp256k1::uint256>::iterator it = _checkpointLegacy.begin(); it != _checkpointLegacy.end(); ++it) {
+        if(!deviceIsSelected(selected, it->first)) {
+            return false;
+        }
+    }
+
+    return true;
+}
+
+static void logJobSlice(const DeviceJob &job, uint64_t weight)
+{
+    std::string msg = "GPU " + util::format(checkpointDeviceId(job.info)) + " " + job.info.name
+        + " weight " + util::format(weight);
+
+    if(job.empty || job.nextKey.cmp(job.endKey) > 0) {
+        msg += " idle";
+    } else {
+        msg += " " + job.nextKey.toString() + " : " + job.endKey.toString();
+    }
+
+    if(!job.pending.empty()) {
+        msg += " +" + util::format((uint32_t)job.pending.size()) + " more";
+    }
+
+    Logger::log(LogLevel::Info, msg);
+}
+
 struct FinderRegistration {
     int index;
     KeyFinder *finder;
@@ -579,12 +1005,6 @@ static void runDevice(int index)
 
     try {
         DeviceJob &job = _jobs[index];
-        if(job.empty || job.nextKey.cmp(job.endKey) > 0) {
-            Logger::log(LogLevel::Info, "GPU " + util::format(job.info.id) + " has no keys left in its range");
-            std::lock_guard<std::mutex> lock(_stateMutex);
-            job.empty = true;
-            return;
-        }
 
         int blocks = (int)_config.blocks;
         int threads = (int)_config.threads;
@@ -630,35 +1050,78 @@ static void runDevice(int index)
                 + util::format(points) + " points");
         }
 
-        Logger::log(LogLevel::Info, "GPU " + util::format(job.info.id) + " " + job.info.name
-            + " " + job.nextKey.toString() + " : " + job.endKey.toString());
-
-        device = getDeviceContext(job.info, blocks, threads, points);
-        if(device == NULL) {
-            throw KeySearchException("No implementation for this device");
-        }
-
-        KeyFinder finder(job.nextKey, job.endKey, _config.compression, device, _config.stride);
-        finder.setResultCallback(resultCallback);
-        finder.setStatusCallback(statusCallback);
-        finder.setStatusInterval(_config.statusInterval);
-
-        FinderRegistration registration(index, &finder);
-
-        finder.init();
-
-        if(!_config.targetsFile.empty()) {
-            finder.setTargets(_config.targetsFile);
-        } else {
-            finder.setTargets(_config.targets);
-        }
-
-        finder.run();
-
         {
             std::lock_guard<std::mutex> lock(_stateMutex);
-            job.nextKey = finder.getNextKey();
-            writeCheckpointUnlocked(true);
+            job.launchBlocks = blocks;
+            job.launchThreads = threads;
+            job.launchPoints = points;
+        }
+
+        while(true) {
+            secp256k1::uint256 sliceNext;
+            secp256k1::uint256 sliceEnd;
+            {
+                std::lock_guard<std::mutex> lock(_stateMutex);
+                if(_stopSearch) {
+                    break;
+                }
+                if(job.empty || job.nextKey.cmp(job.endKey) > 0) {
+                    if(!job.pending.empty()) {
+                        WorkInterval iv = job.pending[0];
+                        job.pending.erase(job.pending.begin());
+                        job.startKey = iv.start;
+                        job.nextKey = iv.start;
+                        job.endKey = iv.end;
+                        job.empty = false;
+                    } else {
+                        job.empty = true;
+                        Logger::log(LogLevel::Info, "GPU " + util::format(checkpointDeviceId(job.info)) + " has no keys left in its range");
+                        break;
+                    }
+                }
+                sliceNext = job.nextKey;
+                sliceEnd = job.endKey;
+            }
+
+            Logger::log(LogLevel::Info, "GPU " + util::format(checkpointDeviceId(job.info)) + " " + job.info.name
+                + " " + sliceNext.toString() + " : " + sliceEnd.toString());
+
+            device = getDeviceContext(job.info, blocks, threads, points);
+            if(device == NULL) {
+                throw KeySearchException("No implementation for this device");
+            }
+
+            bool stoppedEarly = false;
+            {
+                KeyFinder finder(sliceNext, sliceEnd, _config.compression, device, _config.stride);
+                finder.setResultCallback(resultCallback);
+                finder.setStatusCallback(statusCallback);
+                finder.setStatusInterval(_config.statusInterval);
+
+                FinderRegistration registration(index, &finder);
+
+                finder.init();
+
+                if(!_config.targetsFile.empty()) {
+                    finder.setTargets(_config.targetsFile);
+                } else {
+                    finder.setTargets(_config.targets);
+                }
+
+                finder.run();
+
+                std::lock_guard<std::mutex> lock(_stateMutex);
+                job.nextKey = finder.getNextKey();
+                writeCheckpointUnlocked(true);
+                stoppedEarly = _stopSearch || job.nextKey.cmp(sliceEnd) <= 0;
+            }
+
+            delete device;
+            device = NULL;
+
+            if(stoppedEarly) {
+                break;
+            }
         }
     } catch(KeySearchException &ex) {
         std::lock_guard<std::mutex> lock(_stateMutex);
@@ -690,48 +1153,66 @@ int run()
             return 1;
         }
 
-        bool restore = _checkpointHasDevices;
-        if(restore && _checkpointNext.size() != selected.size()) {
-            restore = false;
-        }
-        if(restore) {
-            for(size_t i = 0; i < selected.size(); i++) {
-                if(_checkpointNext.find(selected[i].id) == _checkpointNext.end()) {
-                    restore = false;
-                    break;
-                }
-            }
-        }
-
-        std::vector<KeyspaceShare> shares;
-        if(restore) {
-            splitRange(_config.startKey, _config.endKey, (int)selected.size(), shares);
-        } else {
-            splitRange(_config.nextKey, _config.endKey, (int)selected.size(), shares);
+        std::vector<uint64_t> weights;
+        weights.reserve(selected.size());
+        for(size_t i = 0; i < selected.size(); i++) {
+            weights.push_back(deviceWeight(selected[i]));
         }
 
         _jobs.clear();
         _jobs.resize(selected.size());
         _finders.assign(selected.size(), (KeyFinder *)NULL);
 
-        uint64_t alreadyDone = 0;
         for(size_t i = 0; i < selected.size(); i++) {
             DeviceJob &job = _jobs[i];
             job.info = selected[i];
-            job.startKey = shares[i].start;
-            job.endKey = shares[i].end;
-            job.nextKey = shares[i].start;
-            job.empty = shares[i].empty;
             job.speed = 0;
             job.keysThisRun = 0;
             job.freeMemory = job.info.memory;
             job.deviceMemory = job.info.memory;
             job.targets = 0;
             job.error.clear();
+        }
 
-            if(restore) {
-                std::map<int, secp256k1::uint256>::iterator it = _checkpointNext.find(job.info.id);
-                if(it != _checkpointNext.end() && !job.empty) {
+        if(sameDeviceSet(selected)) {
+            Logger::log(LogLevel::Info, "Resuming per-device slices");
+            for(size_t i = 0; i < selected.size(); i++) {
+                int id = checkpointDeviceId(selected[i]);
+                setJobFromSaved(_jobs[i], _checkpointSlices[id]);
+            }
+        } else if(!_checkpointSlices.empty()) {
+            Logger::log(LogLevel::Info, "GPU set changed; splitting unfinished keys by device speed");
+            std::vector<WorkInterval> unfinished;
+            for(std::map<int, SavedSlice>::iterator it = _checkpointSlices.begin(); it != _checkpointSlices.end(); ++it) {
+                if(it->second.next.cmp(it->second.end) <= 0) {
+                    WorkInterval iv;
+                    iv.start = it->second.next;
+                    iv.end = it->second.end;
+                    unfinished.push_back(iv);
+                }
+                for(size_t q = 0; q < it->second.queue.size(); q++) {
+                    unfinished.push_back(it->second.queue[q]);
+                }
+            }
+            std::vector<std::vector<WorkInterval> > parts;
+            distributeIntervals(unfinished, weights, parts);
+            for(size_t i = 0; i < selected.size(); i++) {
+                setJobFromParts(_jobs[i], parts[i]);
+            }
+        } else if(legacyDeviceSet(selected)) {
+            Logger::log(LogLevel::Info, "Resuming legacy checkpoint");
+            std::vector<KeyspaceShare> shares;
+            splitRange(_config.startKey, _config.endKey, (int)selected.size(), shares);
+            for(size_t i = 0; i < selected.size(); i++) {
+                DeviceJob &job = _jobs[i];
+                job.startKey = shares[i].start;
+                job.endKey = shares[i].end;
+                job.nextKey = shares[i].start;
+                job.empty = shares[i].empty;
+                job.pending.clear();
+
+                std::map<int, secp256k1::uint256>::iterator it = _checkpointLegacy.find(checkpointDeviceId(job.info));
+                if(it != _checkpointLegacy.end() && !job.empty) {
                     if(it->second.cmp(job.endKey) > 0) {
                         job.nextKey = it->second;
                         job.empty = true;
@@ -740,19 +1221,41 @@ int run()
                     }
                 }
             }
-
-            if(!job.empty && job.nextKey.cmp(job.startKey) > 0) {
-                alreadyDone += job.nextKey.sub(job.startKey).toUint64();
+        } else {
+            Logger::log(LogLevel::Info, "Splitting " + _config.startKey.toString() + " : " + _config.endKey.toString() + " by device speed");
+            std::vector<WorkInterval> whole;
+            if(_config.startKey.cmp(_config.endKey) <= 0) {
+                WorkInterval iv;
+                iv.start = _config.startKey;
+                iv.end = _config.endKey;
+                whole.push_back(iv);
+            }
+            std::vector<std::vector<WorkInterval> > parts;
+            distributeIntervals(whole, weights, parts);
+            for(size_t i = 0; i < selected.size(); i++) {
+                setJobFromParts(_jobs[i], parts[i]);
             }
         }
 
-        if(restore) {
-            _config.totalkeys = alreadyDone;
+        bool haveNext = false;
+        secp256k1::uint256 minNext = _config.endKey;
+        for(size_t i = 0; i < _jobs.size(); i++) {
+            logJobSlice(_jobs[i], weights[i]);
+            if(_jobs[i].empty || _jobs[i].nextKey.cmp(_jobs[i].endKey) > 0) {
+                continue;
+            }
+            if(!haveNext || _jobs[i].nextKey.cmp(minNext) < 0) {
+                minNext = _jobs[i].nextKey;
+                haveNext = true;
+            }
+        }
+        if(haveNext) {
+            _config.nextKey = minNext;
         }
 
         Logger::log(LogLevel::Info, "Compression: " + getCompressionString(_config.compression));
-        Logger::log(LogLevel::Info, "Starting at: " + _config.nextKey.toString());
-        Logger::log(LogLevel::Info, "Ending at:   " + _config.endKey.toString());
+        Logger::log(LogLevel::Info, "Range start: " + _config.startKey.toString());
+        Logger::log(LogLevel::Info, "Range end:   " + _config.endKey.toString());
         Logger::log(LogLevel::Info, "Counting by: " + _config.stride.toString());
         Logger::log(LogLevel::Info, "Using " + util::format((uint32_t)selected.size()) + " device" + (selected.size() == 1 ? "" : "s"));
 

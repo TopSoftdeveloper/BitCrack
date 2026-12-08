@@ -15,6 +15,7 @@ namespace cuda {
 		int minor;
 		int mpCount;
 		int cores;
+		int clockKHz;
 		uint64_t mem;
 		std::string name;
 

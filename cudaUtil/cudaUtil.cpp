@@ -24,6 +24,7 @@ cuda::CudaDeviceInfo cuda::getDeviceInfo(int device)
 	devInfo.major = properties.major;
 	devInfo.minor = properties.minor;
 	devInfo.mpCount = properties.multiProcessorCount;
+	devInfo.clockKHz = properties.clockRate;
 	devInfo.mem = properties.totalGlobalMem;
 	devInfo.name = std::string(properties.name);
 
@@ -55,9 +56,17 @@ cuda::CudaDeviceInfo cuda::getDeviceInfo(int device)
 	case 7:
 		cores = 64;
 		break;
-    default:
-        cores = 8;
-        break;
+	case 8:
+		// 8.0 (A100) has 64 cores per SM. 8.6, 8.7, and 8.9 have 128.
+		cores = (devInfo.minor == 0) ? 64 : 128;
+		break;
+	case 9:
+		cores = 128;
+		break;
+	default:
+		// Compute capability 10 and 12 (Blackwell) keep 128 cores per SM.
+		cores = (devInfo.major >= 10) ? 128 : 8;
+		break;
 	}
 	devInfo.cores = cores;
 
