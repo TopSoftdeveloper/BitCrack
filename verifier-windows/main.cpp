@@ -40,7 +40,7 @@ static int cmdVerify(const std::string &path)
 
 	bool decryptOk = true;
 	for(std::map<std::string, std::string>::iterator it = fields.begin(); it != fields.end(); ++it) {
-		if(it->first == "hash" || !progressIsSecretField(it->first)) {
+		if(it->first == "hash" || it->first == "found" || !progressIsSecretField(it->first)) {
 			continue;
 		}
 		std::string plain;
@@ -75,7 +75,7 @@ static int cmdEncrypt(const std::string &path)
 	fields.erase("hash");
 
 	for(std::map<std::string, std::string>::iterator it = fields.begin(); it != fields.end(); ++it) {
-		if(!progressIsSecretField(it->first)) {
+		if(it->first == "found" || !progressIsSecretField(it->first)) {
 			continue;
 		}
 		if(it->second.compare(0, 5, "enc1:") == 0) {
@@ -97,9 +97,10 @@ static int cmdEncrypt(const std::string &path)
 	printField("end", fields);
 	printField("elapsed", fields);
 	printField("stride", fields);
+	printField("found", fields);
 
 	for(std::map<std::string, std::string>::const_iterator it = fields.begin(); it != fields.end(); ++it) {
-		if(it->first == "hash" || it->first == "start" || it->first == "next" || it->first == "end"
+		if(it->first == "hash" || it->first == "found" || it->first == "start" || it->first == "next" || it->first == "end"
 			|| it->first == "elapsed" || it->first == "stride") {
 			continue;
 		}

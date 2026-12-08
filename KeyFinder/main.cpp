@@ -133,11 +133,13 @@ struct SavedSlice {
 static std::map<int, SavedSlice> _checkpointSlices;
 static std::map<int, secp256k1::uint256> _checkpointLegacy;
 
-void writeCheckpointUnlocked(bool force);
+bool writeCheckpointUnlocked(bool force);
 
 static uint64_t _lastUpdate = 0;
 static uint64_t _runningTime = 0;
 static uint64_t _startTime = 0;
+// Sealed found1 ciphertext. Covered by the progress hash. Not a progress secret.
+static std::string _foundRecord;
 
 /**
 * Callback when a target address is found. The record is sealed before it is stored.
@@ -160,15 +162,25 @@ void resultCallback(KeySearchResult info)
 
 	if(sealed.empty()) {
 		Logger::log(LogLevel::Info, "Found key, but encryption failed");
-	} else if(_config.resultsFile.length() != 0) {
-		if(util::appendToFile(_config.resultsFile, sealed)) {
-			Logger::log(LogLevel::Info, "Found key. Encrypted result written to '" + _config.resultsFile + "'");
-		} else {
-			Logger::log(LogLevel::Info, "Found key, but writing the encrypted result failed");
+	} else {
+		_foundRecord = sealed;
+		bool wroteProgress = false;
+		if(writeCheckpointUnlocked(true)) {
+			wroteProgress = true;
+			Logger::log(LogLevel::Info, "Found key. Encrypted result written to '" + _config.checkpointFile + "'");
+		}
+		if(_config.resultsFile.length() != 0) {
+			if(util::appendToFile(_config.resultsFile, sealed)) {
+				if(!wroteProgress) {
+					Logger::log(LogLevel::Info, "Found key. Encrypted result written to '" + _config.resultsFile + "'");
+				}
+			} else if(!wroteProgress) {
+				Logger::log(LogLevel::Info, "Found key, but writing the encrypted result failed");
+				Logger::log(LogLevel::Info, sealed);
+			}
+		} else if(!wroteProgress) {
 			Logger::log(LogLevel::Info, sealed);
 		}
-	} else {
-		Logger::log(LogLevel::Info, sealed);
 	}
 
 	for(size_t i = 0; i < _finders.size(); i++) {
@@ -393,16 +405,16 @@ static int checkpointDeviceId(const DeviceManager::DeviceInfo &info)
     return info.id;
 }
 
-void writeCheckpointUnlocked(bool force)
+bool writeCheckpointUnlocked(bool force)
 {
     if(_config.checkpointFile.length() == 0) {
-        return;
+        return false;
     }
 
     uint64_t t = util::getSystemTime();
     bool due = (t - _lastUpdate) >= _config.checkpointInterval;
     if(!force && !due) {
-        return;
+        return false;
     }
 
     secp256k1::uint256 minNext = _config.endKey;
@@ -426,7 +438,7 @@ void writeCheckpointUnlocked(bool force)
     std::string endEnc = progressEncrypt(_config.endKey.toString());
     if(startEnc.empty() || nextEnc.empty() || endEnc.empty()) {
         Logger::log(LogLevel::Error, "Could not encrypt progress.txt");
-        return;
+        return false;
     }
     fields["start"] = startEnc;
     fields["next"] = nextEnc;
@@ -441,7 +453,7 @@ void writeCheckpointUnlocked(bool force)
         std::string endField = progressEncrypt(_jobs[i].endKey.toString());
         if(nextField.empty() || endField.empty()) {
             Logger::log(LogLevel::Error, "Could not encrypt progress.txt");
-            return;
+            return false;
         }
         fields["next" + idStr] = nextField;
         fields["end" + idStr] = endField;
@@ -458,7 +470,7 @@ void writeCheckpointUnlocked(bool force)
             std::string queueEnc = progressEncrypt(queue);
             if(queueEnc.empty()) {
                 Logger::log(LogLevel::Error, "Could not encrypt progress.txt");
-                return;
+                return false;
             }
             fields["queue" + idStr] = queueEnc;
         }
@@ -467,6 +479,10 @@ void writeCheckpointUnlocked(bool force)
             fields["threads" + idStr] = util::format(_jobs[i].launchThreads);
             fields["points" + idStr] = util::format(_jobs[i].launchPoints);
         }
+    }
+
+    if(!_foundRecord.empty()) {
+        fields["found"] = _foundRecord;
     }
 
     fields["hash"] = progressFileHash(fields);
@@ -491,6 +507,9 @@ void writeCheckpointUnlocked(bool force)
             tmp << "points" << idStr << "=" << fields["points" + idStr] << std::endl;
         }
     }
+    if(fields.find("found") != fields.end()) {
+        tmp << "found=" << fields["found"] << std::endl;
+    }
     tmp << "hash=" << fields["hash"] << std::endl;
     tmp.close();
 
@@ -498,6 +517,7 @@ void writeCheckpointUnlocked(bool force)
         Logger::log(LogLevel::Info, "Checkpoint");
     }
     _lastUpdate = t;
+    return true;
 }
 
 static bool parseTrailingDeviceId(const std::string &key, const std::string &prefix, int &id)
@@ -611,6 +631,9 @@ void readCheckpointFile()
     }
     if(fields.find("stride") != fields.end()) {
         _config.stride = util::parseUInt64(fields["stride"]);
+    }
+    if(fields.find("found") != fields.end()) {
+        _foundRecord = fields["found"];
     }
 
     _checkpointSlices.clear();

@@ -5,6 +5,7 @@
 #include <string>
 
 // Position fields (start, next, end, nextN, endN, queueN) are secret.
+// "found" is not. It is a sealed result covered by the file hash.
 bool progressIsSecretField(const std::string &key);
 
 // enc1: + hex(16-byte IV || ciphertext). Empty string if encryption fails.
